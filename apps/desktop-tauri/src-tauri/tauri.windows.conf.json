@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/generated/licenses/LICENSES/Windows-runtime.txt": "licenses/LICENSES/Windows-runtime.txt"
+    }
+  }
+}

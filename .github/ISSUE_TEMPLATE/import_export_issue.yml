@@ -1,0 +1,64 @@
+name: "入出力 / Import or export"
+description: "ファイルの読み込みや出力の問題 / Report file handling problems"
+title: "[Files] "
+labels: ["import-export","needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **公開されます。** 脆弱性は Security and quality → Report a vulnerability から非公開で報告してください。
+        架空の例だけを使い、原稿、訳文、API キー、トークン、DB、ログ、プロンプト、AI の生応答、個人情報を含む画像は添付しないでください。
+
+        **This report is public.** For vulnerabilities, use Security and quality → Report a vulnerability privately.
+        Use invented examples only. Omit manuscripts, translations, API keys, tokens, databases, logs, prompts, raw provider responses and identifying screenshots.
+  - type: dropdown
+    id: format
+    attributes:
+      label: "形式 / Format"
+      options:
+        - "TXT"
+        - "Markdown"
+        - "CSV"
+        - "TSV"
+        - "PO"
+        - "XLIFF 1.2"
+        - "XLIFF 2.0"
+        - "TBX Basic"
+        - "TMX"
+    validations:
+      required: true
+  - type: dropdown
+    id: direction
+    attributes:
+      label: "操作 / Operation"
+      options:
+        - "取り込み / Import"
+        - "出力プレビュー / Export preview"
+        - "書き出し / Export"
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: "手順と結果 / Steps and result"
+      description: "バージョン、文字コード、行数が分かれば記載してください。 / Include version, encoding and row count if known."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "期待した結果 / Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: minimal_sample
+    attributes:
+      label: "架空の例 / Fictional example"
+      description: "テスト用に作った数行だけを入力してください。 / Type a few invented lines."
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "公開前の確認 / Before posting"
+      options:
+        - label: "機密情報や個人情報は含めていません。 / I have removed private and identifying information."
+          required: true

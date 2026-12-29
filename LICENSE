@@ -1,0 +1,59 @@
+MILFIYU Community License
+
+Copyright 2026 riosagg
+
+This license applies to MILFIYU source code and project documentation
+published by riosagg, unless another license is stated for a specific file.
+
+1. Permissions
+
+You may:
+
+- Use MILFIYU for personal translation work.
+- Use MILFIYU for commercial translation work.
+- View the source code.
+- Modify the software for your own personal use.
+- Modify the software for internal use inside your organization.
+
+2. Restrictions
+
+You may not, without prior written permission from riosagg:
+
+- Redistribute modified versions of MILFIYU.
+- Repackage or redistribute MILFIYU as a competing product or service.
+- Provide MILFIYU, or a modified version of MILFIYU, as a hosted service,
+  SaaS product, managed translation service, or competing translation
+  service for third parties.
+- Use the MILFIYU name, logos, or brand assets to imply endorsement,
+  sponsorship, or official status.
+
+You may not remove or obscure copyright notices, this license, NOTICE files,
+or third-party license notices.
+
+3. Contributions
+
+Public pull requests are not generally accepted at this stage. Issues,
+feedback, vulnerability reports, and safe reproduction notes are welcome.
+
+If riosagg explicitly asks you to submit code, documentation, or another
+copyrightable contribution, the terms for that contribution will be handled
+case by case before it is accepted.
+
+4. Third-Party Components
+
+Third-party components remain under their own licenses. Their notices are
+provided separately where applicable. This license does not change the terms
+of third-party software, libraries, assets, or tools.
+
+5. No Warranty
+
+MILFIYU is provided "as is", without warranty of any kind, express or
+implied, including but not limited to warranties of merchantability, fitness
+for a particular purpose, and non-infringement. Use of MILFIYU is at your
+own risk.
+
+6. Future Licensing
+
+riosagg may later offer MILFIYU under different terms. A future license
+change does not change the terms that applied to earlier copies unless
+riosagg states otherwise in writing.

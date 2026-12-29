@@ -1,0 +1,7 @@
+name,type,license,commercial_use,redistribution,bundled,source_url,notes
+MILFIYU brand mark source,asset,Project-owned,yes,yes,yes,apps/desktop-tauri/assets/brand/milfiyu-mark-source.png,Canonical raster source for app/sidebar/taskbar/installer icon generation
+MILFIYU icon-optimized brand mark,asset,Derived from project-owned source,yes,yes,yes,apps/desktop-tauri/assets/brand/milfiyu-mark-icon-source.png,Transparent icon-optimized crop derived from the canonical MILFIYU brand mark source for small Windows/taskbar/titlebar sizes
+MILFIYU generated Tauri icons,asset,Derived from project-owned source,yes,yes,yes,apps/desktop-tauri/src-tauri/icons/,Generated derivatives from apps/desktop-tauri/assets/brand/milfiyu-mark-icon-source.png for Tauri app icons
+Default Project Template,data,Not included,no,no,no,,No tracked default project template is currently exported; future templates must be rights-cleared before public release
+Sample Import Export Smoke Data,data,Non-public validation fixture,no,no,no,sample-data/,Development and validation fixtures retained outside the public export; excluded from initial source-available public preview export
+Local Model,ai-model,User Provided,depends,depends,no,,MVP uses user-provided API/model settings

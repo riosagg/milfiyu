@@ -1,0 +1,47 @@
+name: "画面・翻訳作業 / Interface and translation"
+description: "画面、表現、操作の改善 / Suggest wording or workflow changes"
+title: "[UI] "
+labels: ["needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **公開されます。** 脆弱性は Security and quality → Report a vulnerability から非公開で報告してください。
+        架空の例だけを使い、原稿、訳文、API キー、トークン、DB、ログ、プロンプト、AI の生応答、個人情報を含む画像は添付しないでください。
+
+        **This report is public.** For vulnerabilities, use Security and quality → Report a vulnerability privately.
+        Use invented examples only. Omit manuscripts, translations, API keys, tokens, databases, logs, prompts, raw provider responses and identifying screenshots.
+  - type: input
+    id: screen
+    attributes:
+      label: "画面・操作 / Screen or action"
+    validations:
+      required: true
+  - type: dropdown
+    id: language
+    attributes:
+      label: "表示言語 / Interface language"
+      options:
+        - "日本語"
+        - "English"
+        - "両方 / Both"
+        - "言語に関係なし / Any"
+    validations:
+      required: true
+  - type: textarea
+    id: feedback
+    attributes:
+      label: "気になった点 / What was confusing?"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "改善案 / Suggested wording or behavior"
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "公開前の確認 / Before posting"
+      options:
+        - label: "機密情報や個人情報は含めていません。 / I have removed private and identifying information."
+          required: true

@@ -1,0 +1,71 @@
+{
+  "scope": "Windows and macOS desktop direct npm dependencies",
+  "source": "apps/desktop-tauri/package-lock.json",
+  "reviewedAt": "2026-12-19",
+  "runtime": [
+    {
+      "name": "react",
+      "version": "19.3.1",
+      "license": "MIT"
+    },
+    {
+      "name": "react-dom",
+      "version": "19.3.1",
+      "license": "MIT"
+    },
+    {
+      "name": "scheduler",
+      "version": "0.28.0",
+      "license": "MIT",
+      "relationship": "transitive runtime dependency of react-dom"
+    }
+  ],
+  "buildTooling": [
+    {
+      "name": "@tauri-apps/cli",
+      "version": "2.12.4",
+      "license": "Apache-2.0 OR MIT"
+    },
+    {
+      "name": "@types/react",
+      "version": "19.3.0",
+      "license": "MIT"
+    },
+    {
+      "name": "@types/react-dom",
+      "version": "19.3.0",
+      "license": "MIT"
+    },
+    {
+      "name": "@vitejs/plugin-react",
+      "version": "6.1.2",
+      "license": "MIT"
+    },
+    {
+      "name": "typescript",
+      "version": "7.0.2",
+      "license": "Apache-2.0"
+    },
+    {
+      "name": "vite",
+      "version": "8.3.7",
+      "license": "MIT"
+    }
+  ],
+  "notableTransitive": [
+    {
+      "name": "rolldown",
+      "version": "1.2.19",
+      "license": "MIT",
+      "relationship": "Vite development and build dependency with platform-specific optional bindings"
+    },
+    {
+      "name": "lightningcss",
+      "version": "1.33.0",
+      "license": "MPL-2.0",
+      "relationship": "development/build-time CSS transformation; includes platform-specific optional packages"
+    }
+  ],
+  "blockedLicenseFamiliesFound": false,
+  "reviewLimitations": "All 87 lockfile package entries were checked for declared license metadata. npm audit reported zero known vulnerabilities for all dependencies. This inventory lists direct and notable dependencies. Packaged attribution requires a separate review."
+}

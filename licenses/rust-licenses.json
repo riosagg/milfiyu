@@ -1,0 +1,116 @@
+{
+  "scope": "Windows Packaged MVP and macOS packaging direct Rust dependencies",
+  "source": [
+    "core/Cargo.lock",
+    "apps/desktop-tauri/src-tauri/Cargo.lock"
+  ],
+  "reviewedAt": "2026-12-19",
+  "core": [
+    {
+      "name": "quick-xml",
+      "version": "0.42.0",
+      "license": "MIT",
+      "notes": "Event-based XLIFF and TBX import. No external entity resolution."
+    },
+    {
+      "name": "libc",
+      "version": "0.2.191",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "windows-sys",
+      "version": "0.61.2",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "rusqlite",
+      "version": "0.41.1",
+      "license": "MIT"
+    },
+    {
+      "name": "serde",
+      "version": "1.0.229",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "serde_json",
+      "version": "1.0.157",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "reqwest",
+      "version": "0.13.5",
+      "license": "MIT OR Apache-2.0",
+      "notes": "Used by Core provider adapters for HTTP/HTTPS requests with platform certificate verification."
+    },
+    {
+      "name": "rustls",
+      "version": "0.23.46",
+      "license": "Apache-2.0 OR ISC OR MIT",
+      "notes": "Explicit ring crypto provider for reqwest rustls-no-provider; default AWS-LC features disabled."
+    }
+  ],
+  "desktop": [
+    {
+      "name": "serde",
+      "version": "1.0.229",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "serde_json",
+      "version": "1.0.157",
+      "license": "MIT OR Apache-2.0"
+    },
+    {
+      "name": "tauri",
+      "version": "2.12.5",
+      "license": "Apache-2.0 OR MIT"
+    },
+    {
+      "name": "tauri-plugin-dialog",
+      "version": "2.8.3",
+      "license": "Apache-2.0 OR MIT",
+      "target": "macOS",
+      "notes": "Used by the Tauri shell for native macOS folder/file picker commands."
+    },
+    {
+      "name": "windows",
+      "version": "0.62.2",
+      "license": "MIT OR Apache-2.0",
+      "target": "Windows"
+    },
+    {
+      "name": "tauri-build",
+      "version": "2.7.4",
+      "license": "Apache-2.0 OR MIT",
+      "relationship": "build dependency"
+    }
+  ],
+  "notableTransitive": [
+    {
+      "name": "libsqlite3-sys",
+      "version": "0.39.1",
+      "license": "MIT",
+      "notes": "Builds bundled SQLite 3.54.1 (public domain)."
+    },
+    {
+      "name": "cssparser / cssparser-macros / selectors / dtoa-short / option-ext",
+      "license": "MPL-2.0",
+      "notes": "Tauri HTML/CSS stack transitive crates; weak copyleft notice obligation."
+    },
+    {
+      "name": "rfd",
+      "version": "0.16.1",
+      "license": "MIT",
+      "notes": "Transitive native file dialog dependency of tauri-plugin-dialog."
+    },
+    {
+      "name": "rustls-platform-verifier",
+      "version": "0.7.1",
+      "license": "MIT OR Apache-2.0",
+      "notes": "Uses platform certificate verification for reqwest TLS."
+    }
+  ],
+  "blockedLicenseFamiliesFound": false,
+  "reviewLimitations": "All-target Cargo metadata reviewed for 460 registry package/version pairs, including Windows/macOS-specific packages. All registry packages declare licenses. r-efi offers MIT or Apache-2.0 alternatives to its LGPL option. Remaining OSV matches are glib 0.18.5 (RUSTSEC-2024-0429) and proc-macro-error 1.0.4 (RUSTSEC-2024-0370, unmaintained) in the Linux/BSD GTK dependency graph, and chrono 0.4.45 (RUSTSEC-2026-0543, unmaintained) under a disabled optional feature. This inventory lists direct and notable dependencies. Runtime and packaged smoke on macOS remain separate release checks."
+}

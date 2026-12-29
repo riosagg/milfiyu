@@ -1,0 +1,50 @@
+name: "試用の感想 / Preview feedback"
+description: "インストールや初回利用の感想 / Share your first experience"
+title: "[Preview] "
+labels: ["preview-feedback","needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **公開されます。** 脆弱性は Security and quality → Report a vulnerability から非公開で報告してください。
+        架空の例だけを使い、原稿、訳文、API キー、トークン、DB、ログ、プロンプト、AI の生応答、個人情報を含む画像は添付しないでください。
+
+        **This report is public.** For vulnerabilities, use Security and quality → Report a vulnerability privately.
+        Use invented examples only. Omit manuscripts, translations, API keys, tokens, databases, logs, prompts, raw provider responses and identifying screenshots.
+  - type: input
+    id: release
+    attributes:
+      label: "バージョン・照合結果 / Version and checksum result"
+      description: "例　0.1.0 Windows x64、SHA256 一致 / 0.1.0 Windows x64, SHA256 matched"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: "OS のバージョン / OS version"
+    validations:
+      required: true
+  - type: textarea
+    id: workflow
+    attributes:
+      label: "試した操作 / What did you try?"
+      description: "例　TXT 取り込み、手動翻訳、CSV 出力 / Import TXT, translate by hand, export CSV"
+    validations:
+      required: true
+  - type: textarea
+    id: feedback
+    attributes:
+      label: "感想 / Feedback"
+    validations:
+      required: true
+  - type: textarea
+    id: limitations
+    attributes:
+      label: "続けられなかった操作 / What prevented progress?"
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "公開前の確認 / Before posting"
+      options:
+        - label: "機密情報や個人情報は含めていません。 / I have removed private and identifying information."
+          required: true

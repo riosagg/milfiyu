@@ -1,0 +1,15 @@
+MILFIYU
+Copyright 2026 riosagg
+
+The MILFIYU Community License covers this project's source and documentation
+unless a file specifies other terms. See LICENSE for the terms. This is a
+source-available preview.
+
+Third-party components retain their own licenses. The source includes
+licenses/THIRD_PARTY_NOTICES.md, licenses/npm-licenses.json,
+licenses/rust-licenses.json and licenses/assets-ledger.csv.
+The Windows x64 package also includes licenses/LICENSES/Windows-runtime.txt
+with runtime components, source links and license texts.
+
+See the official GitHub release for the installer, signing status and SHA256.
+The package includes no AI models, provider accounts or user manuscripts.

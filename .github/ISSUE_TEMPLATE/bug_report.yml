@@ -1,0 +1,57 @@
+name: "不具合 / Bug"
+description: "再現できる不具合を報告する / Report a reproducible problem"
+title: "[Bug] "
+labels: ["bug","needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **公開されます。** 脆弱性は Security and quality → Report a vulnerability から非公開で報告してください。
+        架空の例だけを使い、原稿、訳文、API キー、トークン、DB、ログ、プロンプト、AI の生応答、個人情報を含む画像は添付しないでください。
+
+        **This report is public.** For vulnerabilities, use Security and quality → Report a vulnerability privately.
+        Use invented examples only. Omit manuscripts, translations, API keys, tokens, databases, logs, prompts, raw provider responses and identifying screenshots.
+  - type: input
+    id: version
+    attributes:
+      label: "バージョンと入手方法 / Version and installation method"
+      description: "例　0.1.0 Windows x64 installer"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: "環境 / Platform"
+      options:
+        - "Windows x64"
+        - "Source build / ソースからビルド"
+        - "Other / その他"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "再現手順 / Steps to reproduce"
+      description: "架空の例で、押したボタンの順に書いてください。 / Use fictional data and list the buttons you pressed."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "期待した結果 / Expected behavior"
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: "実際の結果 / Actual behavior"
+      description: "画面名とエラーの要点だけを記載してください。 / Give the screen name and a short summary."
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: "公開前の確認 / Before posting"
+      options:
+        - label: "機密情報や個人情報は含めていません。 / I have removed private and identifying information."
+          required: true

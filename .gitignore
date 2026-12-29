@@ -1,0 +1,78 @@
+# dependencies
+node_modules/
+.pnpm-store/
+.yarn/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Rust
+target/
+
+# build outputs
+dist/
+build/
+out/
+.vite/
+
+# env / secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.p8
+*.pkcs12
+*.jks
+*.keystore
+
+# local runtime data
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+project.meta.json
+.project.meta.json.*.tmp
+*.log
+logs/
+tmp/
+temp/
+_tmp/
+
+# Milfiyu project runtime artifacts
+**/project.db
+**/imports/
+**/exports/
+**/backups/
+**/assets/
+!apps/desktop-tauri/assets/
+!apps/desktop-tauri/assets/brand/
+!apps/desktop-tauri/assets/brand/milfiyu-mark-source.png
+!apps/desktop-tauri/assets/brand/milfiyu-mark-icon-source.png
+**/logs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Tauri generated
+src-tauri/target/
+apps/desktop-tauri/src-tauri/target/
+apps/desktop-tauri/src-tauri/gen/
+apps/desktop-tauri/src-tauri/binaries/
+apps/desktop-tauri/src-tauri/resources/generated/
+
+# early draft docs / local initial notes
+doc/
