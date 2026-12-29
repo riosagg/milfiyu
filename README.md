@@ -1,6 +1,6 @@
 # MILFIYU
 
-[日本語](README.ja.md) · [Changelog](CHANGELOG.md) · [Privacy and security](SECURITY.md)
+[日本語](README.ja.md) · [Client work and licensing](#client-work-and-licensing) · [Changelog](CHANGELOG.md) · [Privacy and security](SECURITY.md)
 
 Translate stories and game dialogue on Windows with the speaker, listener and scene in view. Keep character voices, relationships and terms in separate layers, then see which instructions apply to each line. **You can try the entire path from a text file to a translated CSV without AI.**
 
@@ -85,6 +85,14 @@ Complex formatting may change. DOCX, EPUB, PDF, OCR, TMX import, auto-update and
 
 Use the official repository's **Issues** tab for ordinary problems. Give a small invented example and omit manuscripts, translations, keys, databases and logs. Follow the [private reporting instructions](SECURITY.md) for vulnerabilities.
 
-The license allows personal and commercial translation, source viewing, and personal or internal changes. Redistributing modified versions and offering the software as a service to others require prior written permission. See the [MILFIYU Community License](LICENSE) and [third-party notices](licenses/THIRD_PARTY_NOTICES.md).
+## Client work and licensing
+
+**Translators and translation agencies can use MILFIYU to translate a client's manuscript, deliver the translation and charge for the work.** This is commercial translation under section 1 of the [MILFIYU Community License](LICENSE). You do not need separate permission from the developer for these assignments.
+
+Using MILFIYU as an internal tool and delivering the translation does not by itself constitute a “managed translation service” under section 2. You need prior written permission from the developer to offer MILFIYU's translation features directly to clients through a web service or API, or to redistribute a modified version.
+
+Before sending a client's material to an external AI provider, check your agreement with the client and any confidentiality obligations. Even a preview sends source text to the provider.
+
+You can also use MILFIYU for personal translation, view the source code and modify it for personal use or use within your organization. See the [full license](LICENSE) and [third-party notices](licenses/THIRD_PARTY_NOTICES.md).
 
 [Desktop development](apps/desktop-tauri/README.md) · [Core](core/README.md) · [Feedback](CONTRIBUTING.md) · [Notice](NOTICE)
