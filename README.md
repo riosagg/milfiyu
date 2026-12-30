@@ -97,6 +97,6 @@ See the [MILFIYU Community License](LICENSE) and [third-party notices](licenses/
 
 ## Contributing
 
-We welcome pull requests for code and documentation. The maintainer decides whether to accept each proposal on its merits. See the [contribution guide](CONTRIBUTING.md).
+We welcome pull requests for code and documentation. The maintainer reviews each proposal individually. For your first PR, read the [contribution terms](CONTRIBUTING.md#your-first-pull-request) and leave a short comment to confirm your agreement. You keep your copyright.
 
 [Desktop development](apps/desktop-tauri/README.md) · [Core](core/README.md) · [Feedback](CONTRIBUTING.md) · [Notice](NOTICE)

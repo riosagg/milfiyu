@@ -97,6 +97,6 @@ I'll bring the map.
 
 ## 変更の提案
 
-コードや文書のプルリクエストを歓迎します。採用は提案ごとに判断します。[変更の提案方法](CONTRIBUTING.ja.md)をご覧ください。
+コードや文書のプルリクエストを歓迎します。採用は提案ごとに判断します。初回は[貢献条件と手順](CONTRIBUTING.ja.md#初回のプルリクエスト)を確認し、PR に同意の一文をコメントしてください。著作権は貢献者に残ります。
 
 [開発用セットアップ](apps/desktop-tauri/README.ja.md) · [Core](core/README.ja.md) · [フィードバック](CONTRIBUTING.ja.md) · [通知](NOTICE.ja.md)

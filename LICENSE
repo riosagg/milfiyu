@@ -38,6 +38,18 @@ reviews each proposal and decides whether to accept it on a case-by-case
 basis. Issues, feedback, vulnerability reports, and safe reproduction
 notes are also welcome.
 
+As a limited exception to sections 1 and 2, you may fork, modify and
+share the changes on GitHub as needed to prepare, submit and review a
+pull request to the official MILFIYU repository. This permission does
+not extend to distributing a separate release of a modified version.
+
+Contributors retain their copyright. The MILFIYU Contribution Terms in
+CONTRIBUTING.md describe the additional rights granted to riosagg,
+including commercial use and sublicensing under different terms.
+Contributors confirm agreement in a pull request comment before merge.
+Consent covers that submission and later contributions under the same
+version of the terms.
+
 If riosagg explicitly asks you to submit code, documentation, or another
 copyrightable contribution, the terms for that contribution will be handled
 case by case before it is accepted.
