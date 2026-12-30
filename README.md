@@ -1,6 +1,6 @@
 # MILFIYU
 
-[日本語](README.ja.md) · [Client work and licensing](#client-work-and-licensing) · [Changelog](CHANGELOG.md) · [Privacy and security](SECURITY.md)
+[日本語](README.ja.md) · [Commercial use and licensing](#commercial-use-and-licensing) · [Changelog](CHANGELOG.md) · [Privacy and security](SECURITY.md)
 
 Translate stories and game dialogue on Windows with the speaker, listener and scene in view. Keep character voices, relationships and terms in separate layers, then see which instructions apply to each line. **You can try the entire path from a text file to a translated CSV without AI.**
 
@@ -85,14 +85,18 @@ Complex formatting may change. DOCX, EPUB, PDF, OCR, TMX import, auto-update and
 
 Use the official repository's **Issues** tab for ordinary problems. Give a small invented example and omit manuscripts, translations, keys, databases and logs. Follow the [private reporting instructions](SECURITY.md) for vulnerabilities.
 
-## Client work and licensing
+## Commercial use and licensing
 
-**Translators and translation agencies can use MILFIYU to translate a client's manuscript, deliver the translation and charge for the work.** This is commercial translation under section 1 of the [MILFIYU Community License](LICENSE). You do not need separate permission from the developer for these assignments.
+**Individuals, companies, and other organizations can use MILFIYU for commercial translation.** You can translate internal documents, manuals for your products, and books or games you sell. You can also deliver translations to clients for a fee. None of these uses requires separate permission from the developer.
 
-Using MILFIYU as an internal tool and delivering the translation does not by itself constitute a “managed translation service” under section 2. You need prior written permission from the developer to offer MILFIYU's translation features directly to clients through a web service or API, or to redistribute a modified version.
+You can modify MILFIYU for personal use or use within your organization. You need prior written permission from the developer to redistribute a modified version or offer MILFIYU's translation features to third parties through a web service or API.
 
-Before sending a client's material to an external AI provider, check your agreement with the client and any confidentiality obligations. Even a preview sends source text to the provider.
+Even a preview sends source text to the AI provider. Before using an external provider, check your organization’s policies, client agreements, and confidentiality obligations.
 
-You can also use MILFIYU for personal translation, view the source code and modify it for personal use or use within your organization. See the [full license](LICENSE) and [third-party notices](licenses/THIRD_PARTY_NOTICES.md).
+See the [MILFIYU Community License](LICENSE) and [third-party notices](licenses/THIRD_PARTY_NOTICES.md). The [license for Windows version 0.1.0](https://github.com/riosagg/milfiyu/blob/v0.1.0/LICENSE) remains unchanged.
+
+## Contributing
+
+We welcome pull requests for code and documentation. The maintainer decides whether to accept each proposal on its merits. See the [contribution guide](CONTRIBUTING.md).
 
 [Desktop development](apps/desktop-tauri/README.md) · [Core](core/README.md) · [Feedback](CONTRIBUTING.md) · [Notice](NOTICE)

@@ -10,7 +10,8 @@ published by riosagg, unless another license is stated for a specific file.
 You may:
 
 - Use MILFIYU for personal translation work.
-- Use MILFIYU for commercial translation work.
+- Use MILFIYU for commercial translation work. This permission applies
+  to individuals, companies, and other organizations.
 - View the source code.
 - Modify the software for your own personal use.
 - Modify the software for internal use inside your organization.
@@ -32,8 +33,10 @@ or third-party license notices.
 
 3. Contributions
 
-Public pull requests are not generally accepted at this stage. Issues,
-feedback, vulnerability reports, and safe reproduction notes are welcome.
+Pull requests for code and documentation are welcome. The maintainer
+reviews each proposal and decides whether to accept it on a case-by-case
+basis. Issues, feedback, vulnerability reports, and safe reproduction
+notes are also welcome.
 
 If riosagg explicitly asks you to submit code, documentation, or another
 copyrightable contribution, the terms for that contribution will be handled

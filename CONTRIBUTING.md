@@ -14,6 +14,8 @@ Keep manuscripts, translations, API keys, private endpoints, DBs, exports, logs,
 
 ## Code and documentation
 
-Public pull requests are generally closed to unsolicited changes during this preview. Please discuss the issue first. If a maintainer requests a contribution, the terms are agreed individually before acceptance under the [project license](LICENSE).
+We welcome pull requests for code and documentation. You can submit a pull request without opening an issue first. Describe the purpose of the change and how you checked it. The maintainer reviews each proposal and decides whether to accept it individually.
 
-For requested changes, see [Desktop](apps/desktop-tauri/README.md) and [Core](core/README.md). Keep project database access and provider requests inside Core. Check the license before introducing dependencies. Run checks relevant to the change, including `git diff --check` for documentation. Never submit credentials, local projects, caches, logs or binaries.
+For larger changes, you can discuss the idea in an issue before starting work. If the maintainer explicitly requests a contribution, the terms are agreed individually before acceptance under [section 3 of the license](LICENSE). Please [report vulnerabilities privately](SECURITY.md) and keep details out of public issues and pull requests.
+
+For development instructions, see [Desktop](apps/desktop-tauri/README.md) and [Core](core/README.md). Keep project database access and provider requests inside Core. Check the license before introducing dependencies. Run checks relevant to the change, including `git diff --check` for documentation. Never submit credentials, local projects, caches, logs or binaries.
