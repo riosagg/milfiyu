@@ -4,7 +4,7 @@
     "core/Cargo.lock",
     "apps/desktop-tauri/src-tauri/Cargo.lock"
   ],
-  "reviewedAt": "2026-12-19",
+  "reviewedAt": "2026-12-30",
   "core": [
     {
       "name": "quick-xml",
@@ -25,7 +25,14 @@
     {
       "name": "rusqlite",
       "version": "0.41.1",
-      "license": "MIT"
+      "license": "MIT",
+      "notes": "Bundled SQLite, authorizer hooks and the online backup API for manual snapshots."
+    },
+    {
+      "name": "ring",
+      "version": "0.17.14",
+      "license": "Apache-2.0 AND ISC",
+      "notes": "Also used by rustls. Core uses the existing package for SHA-256 backup checks and random generation IDs."
     },
     {
       "name": "serde",

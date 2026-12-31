@@ -30,6 +30,8 @@ pub(crate) struct ContextPreviewResponse {
     pub(crate) selected_segments: Vec<PreviewSegment>,
     pub(crate) surrounding_segments: Vec<PreviewSegment>,
     pub(crate) involved_characters: Vec<PreviewCharacter>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) name_conflicts: Vec<super::names::NameMatch>,
     pub(crate) segment_character_bindings: Vec<SegmentCharacterBinding>,
     pub(crate) matched_relations: Vec<PreviewRelation>,
     pub(crate) glossary_hits: Vec<PreviewGlossaryHit>,
@@ -330,7 +332,7 @@ pub(crate) fn build_context_preview(
         &mut warnings,
     );
 
-    let selected_segments = selected_indexes
+    let selected_segments: Vec<_> = selected_indexes
         .iter()
         .map(|index| {
             preview_segment(
@@ -418,6 +420,8 @@ pub(crate) fn build_context_preview(
         Vec::new()
     };
     Ok(ContextPreviewResponse {
+        name_conflicts: super::names::NameIndex::from_characters(&involved_characters)
+            .conflicts(&selected_segments, &glossary_hits),
         dialogue_spans,
         allow_dialogue_hints: request.include_surrounding_segments
             && request.surrounding_before > 0

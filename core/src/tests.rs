@@ -1,8 +1,12 @@
 use super::*;
+#[path = "project_restore_tests.rs"]
+pub(crate) mod project_restore_tests;
 #[path = "qa_tests.rs"]
 mod qa_tests;
 #[path = "reasoning_effort_tests.rs"]
 mod reasoning_effort_tests;
+#[path = "run_recovery_tests.rs"]
+mod run_recovery_tests;
 use std::path::Path;
 
 fn route_raw_request(raw_request: &str, config: &ServerConfig) -> String {
@@ -1361,6 +1365,7 @@ fn translation_run_execute_request(
     base_url: String,
 ) -> TranslationRunExecuteRequest {
     TranslationRunExecuteRequest {
+        progress: None,
         qa_rules: QaRules::default(),
         qa_config: None,
         project_path: project.project_path.clone(),
@@ -1952,6 +1957,7 @@ fn translation_update_request(
     TranslationUpdateRequest {
         project_path: project.project_path.clone(),
         segment_id: segment_id.to_string(),
+        expected_revision: None,
         translated_text: None,
         translation_status: None,
     }
@@ -2175,7 +2181,11 @@ fn health_returns_canonical_shape_without_origin_or_cors_headers() {
 
     assert!(response.starts_with("HTTP/1.1 200 OK"));
     assert!(!response.contains("Access-Control-Allow-Origin"));
-    assert!(response.contains(r#"{"status":"ok","version":"0.1.0","mode":"development"}"#));
+    let body: serde_json::Value = serde_json::from_str(response_body(&response)).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"status":"ok","version":env!("CARGO_PKG_VERSION"),"mode":"development"})
+    );
 }
 
 #[test]
@@ -2538,6 +2548,7 @@ fn project_db_integrity_check_ok_after_representative_writes() {
     })
     .expect("segment update should succeed");
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[0].id.clone(),
         translated_text: Some(Some("translated alpha".to_string())),
@@ -2602,6 +2613,7 @@ fn create_project_initializes_table_columns_and_work_contexts_indexes() {
         SEGMENTS_TABLE,
         &[
             "id",
+            "input_revision",
             "project_id",
             "import_job_id",
             "stable_key",
@@ -7648,6 +7660,7 @@ fn run_plan_preview_excludes_reviewed_and_manual_fixed_by_default() {
     .expect("segments should list")
     .segments;
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[1].id.clone(),
         translated_text: Some(Some("reviewed beta".to_string())),
@@ -7655,6 +7668,7 @@ fn run_plan_preview_excludes_reviewed_and_manual_fixed_by_default() {
     })
     .expect("reviewed translation should save");
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[2].id.clone(),
         translated_text: Some(Some("manual gamma".to_string())),
@@ -7743,6 +7757,7 @@ fn run_plan_preview_filtered_target_uses_project_wide_segment_filters() {
     })
     .expect("segment metadata should update");
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[0].id.clone(),
         translated_text: Some(Some("translated 1".to_string())),
@@ -7900,6 +7915,7 @@ fn run_plan_preview_filtered_target_uses_work_context_filters() {
     })
     .expect("weak chapter context should create");
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[1].id.clone(),
         translated_text: Some(Some("translated beta".to_string())),
@@ -8031,6 +8047,7 @@ fn run_plan_preview_filtered_target_preserves_reviewed_manual_fixed_protection()
     .expect("segments should list")
     .segments;
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[1].id.clone(),
         translated_text: Some(Some("reviewed beta".to_string())),
@@ -8038,6 +8055,7 @@ fn run_plan_preview_filtered_target_preserves_reviewed_manual_fixed_protection()
     })
     .expect("reviewed translation should save");
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[2].id.clone(),
         translated_text: Some(Some("manual gamma".to_string())),
@@ -8173,6 +8191,7 @@ fn run_plan_preview_untranslated_target_and_validation() {
     .expect("segments should list")
     .segments;
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[0].id.clone(),
         translated_text: Some(Some("machine alpha".to_string())),
@@ -8625,6 +8644,7 @@ fn translation_run_execute_invalid_provider_output_does_not_save_failed_batch() 
         Some("Previous alpha")
     );
     assert_eq!(translations.translations[0].translation_status, "error");
+    assert!(translations.translations[0].translation_revision > 0);
     assert_eq!(translations.translations[1].translated_text, None);
     assert_eq!(translations.translations[1].translation_status, "error");
     let error_translations = list_translations(TranslationListRequest {
@@ -8998,6 +9018,177 @@ fn translation_apis_reject_provider_fields() {
 }
 
 #[test]
+fn translation_history_rejects_missing_and_invalid_versions() {
+    let body = br#"{"projectPath":"test","segmentId":"row","historyId":1}"#;
+    assert!(handle_translation_history(body, true).contains("expectedRevision is required"));
+    let body = br#"{"projectPath":"test","segmentId":"row","beforeId":-1}"#;
+    assert!(handle_translation_history(body, false).contains("validation_error"));
+    for value in [
+        serde_json::json!(null),
+        serde_json::json!(-1),
+        serde_json::json!("0"),
+        serde_json::json!(0.5),
+    ] {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "projectPath":"test","segmentId":"row","expectedRevision":value
+        }))
+        .unwrap();
+        assert!(handle_translation_update(&payload).contains("validation_error"));
+    }
+}
+
+#[test]
+fn translation_history_rejects_second_editor_and_keeps_the_winner() {
+    let project = create_test_project("translation_history_conflict");
+    let source_path = import_three_test_segments(&project, "translation_history_conflict");
+    let row = first_segment(&project);
+    let read = || {
+        let response = handle_translation_list(
+            &serde_json::to_vec(&serde_json::json!({
+                "projectPath": project.project_path
+            }))
+            .unwrap(),
+        );
+        let data: serde_json::Value = serde_json::from_str(response_body(&response)).unwrap();
+        data["translations"][0].clone()
+    };
+    let first = read();
+    let second = read();
+    assert_eq!(first["translationRevision"], 0);
+    let save = |editor: &serde_json::Value, text: &str| {
+        handle_translation_update(
+            &serde_json::to_vec(&serde_json::json!({
+                "projectPath": project.project_path, "segmentId": row.id,
+                "expectedRevision": editor["translationRevision"],
+                "translatedText": text, "translationStatus": "manual_fixed"
+            }))
+            .unwrap(),
+        )
+    };
+    assert!(save(&first, "first edit").starts_with("HTTP/1.1 200"));
+    let stale = save(&second, "stale edit");
+    assert!(stale.starts_with("HTTP/1.1 409 Conflict"));
+    assert!(stale.contains("translation_conflict"));
+    assert!(!stale.contains("first edit"));
+    assert_eq!(read()["translatedText"], "first edit");
+    assert_eq!(read()["translationRevision"], 1);
+    let _ = fs::remove_file(source_path);
+    let _ = fs::remove_dir_all(project.project_path);
+}
+
+#[test]
+fn translation_history_restore_retains_both_versions_and_checks_row_scope() {
+    let project = create_test_project("translation_history_restore");
+    let source = import_three_test_segments(&project, "translation_history_restore");
+    let rows = all_test_segments(&project);
+    let id = &rows[0].id;
+    let history = |before: Option<i64>| {
+        let mut body = serde_json::json!({"projectPath": project.project_path, "segmentId":id});
+        if let Some(cursor) = before {
+            body["beforeId"] = cursor.into();
+        }
+        let response = handle_translation_history(&serde_json::to_vec(&body).unwrap(), false);
+        assert!(response.starts_with("HTTP/1.1 200"));
+        serde_json::from_str::<serde_json::Value>(response_body(&response)).unwrap()
+    };
+    let restore = |segment: &str, version: i64, expected: i64| {
+        handle_translation_history(&serde_json::to_vec(&serde_json::json!({
+            "projectPath":project.project_path, "segmentId":segment, "historyId":version, "expectedRevision":expected
+        })).unwrap(),true)
+    };
+    let update = |text: Option<&str>, status: &str| {
+        update_translation(TranslationUpdateRequest {
+            translated_text: Some(text.map(str::to_owned)),
+            translation_status: Some(status.into()),
+            ..translation_update_request(&project, id)
+        })
+        .unwrap()
+    };
+    assert_eq!(history(None)["entries"], serde_json::json!([]));
+    let db = Connection::open(Path::new(&project.project_path).join("project.db")).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='translation_history'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    update(Some("  original  "), "machine_translated");
+    update(Some("  original  "), "reviewed");
+    update(None, "untranslated");
+    assert_eq!(update(None, "untranslated").translation_revision, 3);
+    let entries = history(None);
+    assert_eq!(entries["entries"][0]["translationStatus"], "reviewed");
+    assert_eq!(
+        entries["entries"][1]["translationStatus"],
+        "machine_translated"
+    );
+    assert_eq!(entries["entries"][2]["translationStatus"], "untranslated");
+    assert!(restore(id, 3, 2).contains("translation_conflict"));
+    update_translation(TranslationUpdateRequest {
+        translated_text: Some(Some("other".into())),
+        translation_status: Some("manual_fixed".into()),
+        ..translation_update_request(&project, &rows[1].id)
+    })
+    .unwrap();
+    assert!(restore(&rows[1].id, 3, 4).contains("history_not_found"));
+    assert!(restore(id, 3, 3).starts_with("HTTP/1.1 200"));
+    let restored = first_segment(&project);
+    assert_eq!(restored.translated_text.as_deref(), Some("  original  "));
+    assert_eq!(restored.translation_status, "reviewed");
+    assert_eq!(restored.translation_revision, 5);
+    assert!(restore(id, 5, 5).starts_with("HTTP/1.1 200"));
+    assert_eq!(first_segment(&project).translated_text, None);
+    assert!(restore(id, 3, 3).contains("translation_conflict"));
+    assert_eq!(history(None)["entries"].as_array().unwrap().len(), 5);
+    for i in 0..7 {
+        update(Some(&format!("edit {i}")), "manual_fixed");
+    }
+    let page = history(None);
+    assert_eq!(page["hasMore"], true);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 10);
+    let tail = history(page["entries"][9]["id"].as_i64());
+    assert_eq!(tail["hasMore"], false);
+    assert_eq!(tail["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(tail["entries"][1]["id"], 1);
+    drop(db);
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_dir_all(project.project_path);
+}
+
+#[test]
+fn translation_history_rolls_back_both_writes_on_failure() {
+    let project = create_test_project("translation_history_rollback");
+    let source = import_three_test_segments(&project, "translation_history_rollback");
+    let row = first_segment(&project);
+    let save = |text: &str| {
+        update_translation(TranslationUpdateRequest {
+            translated_text: Some(Some(text.to_owned())),
+            translation_status: Some("manual_fixed".into()),
+            ..translation_update_request(&project, &row.id)
+        })
+    };
+    save("saved").unwrap();
+    let db = Connection::open(Path::new(&project.project_path).join("project.db")).unwrap();
+    for operation in ["UPDATE ON segments", "INSERT ON translation_history"] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_save BEFORE {operation} BEGIN SELECT RAISE(ABORT,'test'); END;"
+        ))
+        .unwrap();
+        assert!(save("discarded").is_err());
+        db.execute_batch("DROP TRIGGER reject_save").unwrap();
+        let current = first_segment(&project);
+        assert_eq!(current.translation_revision, 1);
+        assert_eq!(current.translated_text.as_deref(), Some("saved"));
+    }
+    drop(db);
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_dir_all(project.project_path);
+}
+
+#[test]
 fn translation_update_saves_text_status_and_updated_at() {
     let project = create_test_project("translation_update_success");
     let source_path = import_three_test_segments(&project, "translation_update_success");
@@ -9207,6 +9398,16 @@ fn translation_routes_require_authorization() {
 
     assert!(list.starts_with("HTTP/1.1 401 Unauthorized"));
     assert!(update.starts_with("HTTP/1.1 401 Unauthorized"));
+    for action in ["history", "restore"] {
+        let response = route_raw_request(
+            &format!(
+                "POST /api/projects/translations/{action} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+                update_body.len(), update_body
+            ),
+            &config,
+        );
+        assert!(response.starts_with("HTTP/1.1 401 Unauthorized"));
+    }
 }
 
 #[test]
@@ -15156,6 +15357,7 @@ fn segment_list_filters_project_wide_with_total_and_pagination() {
     })
     .expect("segment metadata should update");
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[0].id.clone(),
         translated_text: Some(Some("translated 1".to_string())),
@@ -15306,6 +15508,7 @@ fn segment_list_filters_by_work_context_id_and_unset() {
     })
     .expect("weak chapter context should create");
     update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: segments[1].id.clone(),
         translated_text: Some(Some("translated beta".to_string())),
@@ -16131,6 +16334,7 @@ fn segment_update_and_translation_update_do_not_mutate_source_correction() {
     })
     .expect("segment metadata should update");
     let translation_updated = update_translation(TranslationUpdateRequest {
+        expected_revision: None,
         project_path: project.project_path.clone(),
         segment_id: first.id.clone(),
         translated_text: Some(Some("Translated alpha".to_string())),
@@ -17178,6 +17382,10 @@ fn content_length_is_minimum_body_bytes_to_read() {
 }
 
 fn http_receive_response(request: &[u8], close_write: bool) -> String {
+    http_receive_response_with_timeout(request, close_write, Duration::from_secs(5))
+}
+
+fn http_receive_response_with_timeout(request: &[u8], close_write: bool, timeout: Duration) -> String {
     let listener = TcpListener::bind((LOOPBACK_HOST, 0)).expect("test listener should bind");
     let port = listener
         .local_addr()
@@ -17190,12 +17398,12 @@ fn http_receive_response(request: &[u8], close_write: bool) -> String {
     }));
     let worker = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("test socket should accept");
-        handle_connection_with_read_timeout(stream, state, 1, Duration::from_millis(100))
+        handle_connection_with_read_timeout(stream, state, 1, timeout)
             .expect("read failures should still write structured responses");
     });
     let mut client = TcpStream::connect((LOOPBACK_HOST, port)).expect("test client should connect");
     client
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(timeout + Duration::from_secs(3)))
         .expect("test timeout should set");
     client
         .write_all(request)
@@ -17215,9 +17423,10 @@ fn http_receive_response(request: &[u8], close_write: bool) -> String {
 
 #[test]
 fn http_receive_timeout_returns_structured_error_with_cors() {
-    let response = http_receive_response(
+    let response = http_receive_response_with_timeout(
         b"POST /api/projects/open HTTP/1.1\r\nOrigin: http://127.0.0.1:5173\r\nContent-Length: 100\r\n\r\n{",
         false,
+        Duration::from_millis(100),
     );
     assert!(response.starts_with("HTTP/1.1 408 Request Timeout"));
     assert!(response.contains("Access-Control-Allow-Origin: http://127.0.0.1:5173"));

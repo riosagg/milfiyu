@@ -25,6 +25,7 @@ export type CoreProjectDto = {
 };
 
 export type CoreProjectCreateRequest = {
+  mode?: "newFolder" | "existingEmpty";
   displayName: string;
   projectPath: string;
   sourceLanguage: string;
@@ -131,6 +132,8 @@ export type CoreCharacterDto = {
 };
 
 export type CoreSegmentDto = {
+  inputRevision?: number;
+  translationRevision?: number;
   id: string;
   projectId: string;
   importJobId: string | null;
@@ -209,6 +212,11 @@ export type CoreSegmentReorderResponse = {
 };
 
 export type CoreSegmentUpdateRequest = {
+  expectedInputRevision: number;
+  expectedRevision: number;
+  correctedSourceText?: string | null;
+  translatedText?: string | null;
+  translationStatus?: CoreTranslationStatus;
   projectPath: string;
   segmentId: string;
   segmentType?: CoreSegmentType;
@@ -480,6 +488,8 @@ export type CoreWorkContextDeleteResponse = {
 };
 
 export type CoreTranslationDto = {
+  inputRevision?: number;
+  translationRevision?: number;
   segmentId: string;
   importOrder: number;
   displayOrder: number;
@@ -505,6 +515,9 @@ export type CoreTranslationListResponse = {
 };
 
 export type CoreTranslationUpdateRequest = {
+  resolveUnknownRunId?: string;
+  expectedInputRevision: number;
+  expectedRevision: number;
   projectPath: string;
   segmentId: string;
   translatedText?: string | null;
@@ -945,6 +958,7 @@ export type CoreContextPreviewResponse = {
   selectedSegments: CoreContextPreviewSegment[];
   surroundingSegments: CoreContextPreviewSegment[];
   involvedCharacters: CoreContextPreviewCharacter[];
+  nameConflicts?: { source: string; target: string; glossaryTarget: string }[];
   segmentCharacterBindings: CoreContextPreviewBinding[];
   matchedRelations: CoreContextPreviewRelation[];
   glossaryHits: CoreContextPreviewGlossaryHit[];
@@ -1113,6 +1127,8 @@ export type CoreTranslationRunPlanBatch = {
 };
 
 export type CoreTranslationRunPlanPreviewResponse = {
+  inputRevisions: Record<string, number>;
+  revisions: Record<string, number>;
   project: {
     projectId: string;
     displayName: string;
@@ -1161,6 +1177,7 @@ function translationProviderBody(provider: CoreTranslationRunProviderConfig) {
 }
 
 export type CoreTranslationRunExecuteRequest = {
+  progress?: { runId: string; targets?: Record<string, number>; inputTargets?: Record<string, number> };
   qaRules?: CoreQaRules;
   qaConfig?: CoreQaConfiguration;
   projectPath: string;
@@ -1224,7 +1241,7 @@ export type CoreTranslationRunExecuteResponse = {
     targetMode: "segmentIds" | "range" | "untranslated" | "filtered";
     providerCalled: boolean;
     persisted: boolean;
-    persistedRunMetadata: false;
+    persistedRunMetadata: boolean;
     persistedPrompts: false;
     persistedRawProviderResponses: false;
     apiKeyPersisted: false;
@@ -1281,6 +1298,7 @@ export type CoreMockTranslationResponse = {
 };
 
 export type CoreProviderTranslationRequest = {
+  versions?: { inputs: Record<string, number>; translations: Record<string, number> };
   qaRules?: CoreQaRules;
   qaConfig?: CoreQaConfiguration;
   projectPath: string;
@@ -1295,6 +1313,7 @@ export type CoreProviderTranslationRequest = {
 };
 
 export type CoreProviderTranslationBatchRequest = {
+  versions?: { inputs: Record<string, number>; translations: Record<string, number> };
   qaRules?: CoreQaRules;
   qaConfig?: CoreQaConfiguration;
   projectPath: string;
@@ -1340,6 +1359,7 @@ export type CoreProviderTranslationUsage = {
 };
 
 export type CoreProviderTranslationResponse = {
+  unknownRunId?: string;
   qa?: CoreQaReport;
   project: {
     projectId: string;
@@ -1457,9 +1477,10 @@ export async function createProject(
   let body: unknown;
 
   try {
-    body = await requestJson(config, "/api/projects", {
+    body = await requestJson(config, request.mode ? "/api/projects/create-in-folder" : "/api/projects", {
       method: "POST",
       body: JSON.stringify({
+        mode: request.mode,
         displayName: request.displayName,
         projectPath: request.projectPath,
         sourceLanguage: request.sourceLanguage,
@@ -1499,6 +1520,84 @@ export async function openProject(
   }
 
   return body;
+}
+
+export type BackupSummary = {
+  backupId: string;
+  createdAtMs: number;
+  segmentCount: number;
+  translatedCount: number;
+  dataBytes: number;
+  kind: "manual" | "automatic";
+  status: "verified" | "unchecked";
+};
+export type BackupEntry = BackupSummary | { backupId: string; status: "invalid"; error: string };
+export type BackupSource = { projectPath: string; backupId: string } | { backupPath: string };
+
+function backupId(value: unknown): value is string {
+  return typeof value === "string" && /^\d{16}-[a-f0-9]{16}$/.test(value);
+}
+
+function isBackupSummary(value: unknown): value is BackupSummary {
+  return isRecord(value) && backupId(value.backupId) && (value.kind === "manual" || value.kind === "automatic") &&
+    (value.status === "unchecked" || value.status === "verified") &&
+    [value.createdAtMs, value.segmentCount, value.translatedCount, value.dataBytes].every(
+      n => typeof n === "number" && Number.isSafeInteger(n) && n >= 0
+    ) && Number(value.createdAtMs) === Number(value.backupId.slice(0, 16)) &&
+    Number(value.translatedCount) <= Number(value.segmentCount);
+}
+
+function badBackupResponse(): never {
+  throw new CoreClientError("Unexpected backup response", "invalid_response");
+}
+
+export type AutomaticStatus = {
+  enabled: boolean;
+  lastSuccessMs: number | null;
+  outcome: "idle" | "deferred" | "created" | "cleanup_warning";
+};
+
+export function projectBackups(config: CoreClientConfig) {
+  const post = (action: string, data: object) =>
+    requestJson(config, "/api/projects/backups/" + action, { method: "POST", body: JSON.stringify(data) });
+  return {
+    async automatic(projectPath: string, action: "status" | "check" | boolean): Promise<AutomaticStatus> {
+      const body = typeof action === "boolean"
+        ? await post("automatic/configure", { projectPath, enabled: action })
+        : await post("automatic/" + action, { projectPath });
+      if (!isRecord(body) || typeof body.enabled !== "boolean" ||
+          !(body.lastSuccessMs === null || (typeof body.lastSuccessMs === "number" &&
+            Number.isSafeInteger(body.lastSuccessMs) && body.lastSuccessMs >= 0)) ||
+          !(body.outcome === "idle" || body.outcome === "deferred" ||
+            body.outcome === "created" || body.outcome === "cleanup_warning")) return badBackupResponse();
+      return { enabled: body.enabled, lastSuccessMs: body.lastSuccessMs, outcome: body.outcome };
+    },
+    async create(projectPath: string) {
+      const body = await post("create", { projectPath });
+      if (!isRecord(body) || !isBackupSummary(body.backup) || body.backup.status !== "verified") return badBackupResponse();
+      return body.backup;
+    },
+    async list(projectPath: string, beforeId?: string) {
+      const body = await post("list", { projectPath, beforeId });
+      if (!isRecord(body) || !Array.isArray(body.backups) || body.backups.length > 50 ||
+        !(body.nextBeforeId === null || backupId(body.nextBeforeId)) ||
+        !body.backups.every((v): v is BackupEntry => isBackupSummary(v) ||
+          (isRecord(v) && backupId(v.backupId) && v.status === "invalid" && typeof v.error === "string"))) return badBackupResponse();
+      return { entries: body.backups, next: body.nextBeforeId };
+    },
+    async verify(source: BackupSource) {
+      const body = await post("backupPath" in source ? "inspect-folder" : "verify", source);
+      if (!isRecord(body) || !isBackupSummary(body.backup) || body.backup.status !== "verified" ||
+        ("backupId" in source && body.backup.backupId !== source.backupId) ||
+        typeof body.verificationTag !== "string" || !/^[a-f0-9]{64}$/.test(body.verificationTag)) return badBackupResponse();
+      return { source, backup: body.backup, verificationTag: body.verificationTag };
+    },
+    async restore(selection: { source: BackupSource; backup: BackupSummary; verificationTag: string }, destinationPath: string) {
+      const { source, backup, verificationTag } = selection;
+      const body = await post("restore", { ...source, backupId: backup.backupId, verificationTag, destinationPath });
+      if (!isRecord(body) || body.backupId !== backup.backupId || body.restored !== true) return badBackupResponse();
+    }
+  };
 }
 
 export async function getDashboardSummary(
@@ -1908,22 +2007,16 @@ export async function updateSegment(
   let body: unknown;
 
   try {
-    body = await requestJson(config, "/api/projects/segments/update", {
+    body = await requestJson(config, "/api/projects/segments/save", {
       method: "POST",
-      body: JSON.stringify({
-        projectPath: request.projectPath,
-        segmentId: request.segmentId,
-        segmentType: request.segmentType,
-        speakerId: request.speakerId,
-        listenerId: request.listenerId,
-        mappingStatus: request.mappingStatus
-      })
+      body: JSON.stringify(request)
     });
   } catch (error) {
     throw normalizeSegmentUpdateError(error);
   }
 
-  if (!isSegmentUpdateResponse(body)) {
+  if (!isSegmentUpdateResponse(body) || body.segment.id !== request.segmentId ||
+      !validRevision(body.segment.inputRevision) || !validRevision(body.segment.translationRevision)) {
     throw new CoreClientError("Core APIの応答形式が不正です", "invalid_response");
   }
 
@@ -2111,8 +2204,44 @@ export async function previewTranslationRunPlan(
   if (!isTranslationRunPlanPreviewResponse(body)) {
     throw new CoreClientError("Core APIの応答形式が不正です", "invalid_response");
   }
+  // Only the IDs actually displayed in the plan may become durable targets.
+  const ids = body.runPlan.batches.flatMap(batch => batch.segmentIds);
+  if (ids.length !== body.runPlan.totalTargetSegments || new Set(ids).size !== ids.length ||
+      Object.keys(body.inputRevisions).length !== ids.length ||
+      Object.keys(body.revisions).length !== ids.length ||
+      ids.some(id => !validRevision(body.revisions[id]) || !validRevision(body.inputRevisions[id]))) {
+    throw new CoreClientError("Core APIの応答形式が不正です", "invalid_response");
+  }
 
   return body;
+}
+
+export type RunRecovery = {
+  unfinishedIds: string[];
+  runs: {
+    runId: string;
+    startedMs: number;
+    saved: number;
+    failed: number;
+    pending: number;
+    skipped: number;
+    unknown: number[];
+    remainingIds: string[];
+  }[];
+};
+
+export async function readRunRecovery(config: CoreClientConfig, projectPath: string): Promise<RunRecovery> {
+  const data = await requestJson(config, "/api/projects/translation/run/recovery", {
+    method: "POST", body: JSON.stringify({ projectPath })
+  });
+  const ids = (v: unknown): v is string[] => Array.isArray(v) && v.every(id => typeof id === "string" && id);
+  if (!isRecord(data) || !ids(data.unfinishedIds) || !Array.isArray(data.runs) || !data.runs.every(run =>
+    isRecord(run) && typeof run.runId === "string" && /^[a-f0-9]{32}$/i.test(run.runId) &&
+    validRevision(run.startedMs) && validRevision(run.saved) && validRevision(run.skipped) &&
+    validRevision(run.failed) && validRevision(run.pending) && ids(run.remainingIds) &&
+    run.remainingIds.length === run.pending + run.failed && Array.isArray(run.unknown) && run.unknown.every(validRevision)
+  )) throw new CoreClientError("Invalid translation progress", "invalid_response");
+  return { unfinishedIds: data.unfinishedIds, runs: data.runs };
 }
 
 export async function executeTranslationRun(
@@ -2125,6 +2254,7 @@ export async function executeTranslationRun(
     body = await requestJson(config, "/api/projects/translation/run/execute", {
       method: "POST",
       body: JSON.stringify({
+        progress: request.progress,
         projectPath: request.projectPath,
         target: request.target,
         batchSize: request.batchSize,
@@ -2153,7 +2283,8 @@ export async function executeTranslationRun(
   }
 
   body = omitUnverifiableLegacyQa(body, request.qaConfig, "saved_run");
-  if (!isTranslationRunExecuteResponse(body) || !matchesQaSelection(body.qa, request.qaRules, request.qaConfig)) {
+  if (!isTranslationRunExecuteResponse(body) || body.trace.persistedRunMetadata !== Boolean(request.progress) ||
+      !matchesQaSelection(body.qa, request.qaRules, request.qaConfig)) {
     throw new CoreClientError("Core APIの応答形式が不正です", "invalid_response");
   }
 
@@ -2170,6 +2301,7 @@ export async function providerTranslationPreview(
     body = await requestJson(config, "/api/projects/translation/provider-preview", {
       method: "POST",
       body: JSON.stringify({
+        versions: request.versions,
         projectPath: request.projectPath,
         segmentIds: request.segmentIds,
         provider: translationProviderBody(request.provider),
@@ -2205,6 +2337,7 @@ export async function previewTranslationProviderBatch(
     body = await requestJson(config, "/api/projects/translation/provider-preview-batch", {
       method: "POST",
       body: JSON.stringify({
+        versions: request.versions,
         projectPath: request.projectPath,
         segmentIds: request.segmentIds,
         translationProfile: request.translationProfile,
@@ -2731,6 +2864,51 @@ export async function listTranslations(
   return body;
 }
 
+export type TranslationHistoryEntry = {
+  id: number;
+  translatedText: string | null;
+  translationStatus: CoreTranslationStatus;
+  replacedAtMs: number;
+};
+
+function validRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isHistoryEntry(entry: unknown): entry is TranslationHistoryEntry {
+  return isRecord(entry) && validRevision(entry.id) && entry.id > 0 &&
+    (typeof entry.translatedText === "string" || entry.translatedText === null) &&
+    isCoreTranslationStatus(entry.translationStatus) && validRevision(entry.replacedAtMs);
+}
+
+type HistoryRow = { projectPath: string; segmentId: string };
+
+export async function translationHistory(
+  config: CoreClientConfig, request: HistoryRow & { beforeId?: number }
+): Promise<{ entries: TranslationHistoryEntry[]; hasMore: boolean }> {
+  const body: unknown = await requestJson(config, "/api/projects/translations/history", {
+    method: "POST", body: JSON.stringify(request)
+  });
+  if (!isRecord(body) || !Array.isArray(body.entries) || !body.entries.every(isHistoryEntry) ||
+      typeof body.hasMore !== "boolean") {
+    throw new CoreClientError("Invalid translation history", "invalid_response");
+  }
+  return { entries: body.entries, hasMore: body.hasMore };
+}
+
+export async function restoreTranslation(
+  config: CoreClientConfig, request: HistoryRow & { historyId: number; expectedRevision: number; expectedInputRevision: number }
+): Promise<CoreTranslationResponse> {
+  const body: unknown = await requestJson(config, "/api/projects/translations/restore", {
+    method: "POST", body: JSON.stringify(request)
+  });
+  if (!isTranslationResponse(body) || body.translation.segmentId !== request.segmentId ||
+      !validRevision(body.translation.translationRevision)) {
+    throw new CoreClientError("Invalid restored translation", "invalid_response");
+  }
+  return body;
+}
+
 export async function updateTranslation(
   config: CoreClientConfig,
   request: CoreTranslationUpdateRequest
@@ -2744,7 +2922,10 @@ export async function updateTranslation(
         projectPath: request.projectPath,
         segmentId: request.segmentId,
         translatedText: request.translatedText,
-        translationStatus: request.translationStatus
+        translationStatus: request.translationStatus,
+        expectedInputRevision: request.expectedInputRevision,
+        resolveUnknownRunId: request.resolveUnknownRunId,
+        expectedRevision: request.expectedRevision
       })
     });
   } catch (error) {
@@ -3592,6 +3773,10 @@ function isContextPreviewResponse(value: unknown): value is CoreContextPreviewRe
     value.surroundingSegments.every(isContextPreviewSegment) &&
     Array.isArray(value.involvedCharacters) &&
     value.involvedCharacters.every(isContextPreviewCharacter) &&
+    (value.nameConflicts === undefined || (Array.isArray(value.nameConflicts) &&
+      value.nameConflicts.every(c => isRecord(c) && typeof c.source === "string" && c.source.trim() &&
+        typeof c.target === "string" && c.target.trim() && typeof c.glossaryTarget === "string" &&
+        c.glossaryTarget.trim() && c.target !== c.glossaryTarget))) &&
     Array.isArray(value.segmentCharacterBindings) &&
     value.segmentCharacterBindings.every(isContextPreviewBinding) &&
     Array.isArray(value.matchedRelations) &&
@@ -3749,6 +3934,8 @@ function isTranslationRunPlanPreviewResponse(value: unknown): value is CoreTrans
   return (
     isRecord(value) &&
     isContextPreviewProject(value.project) &&
+    isNumberRecord(value.inputRevisions) && !Array.isArray(value.inputRevisions) &&
+    isNumberRecord(value.revisions) && !Array.isArray(value.revisions) &&
     isRecord(value.runPlan) &&
     typeof value.runPlan.totalTargetSegments === "number" &&
     typeof value.runPlan.batchSize === "number" &&
@@ -3808,7 +3995,7 @@ function isTranslationRunExecuteResponse(value: unknown): value is CoreTranslati
     isTranslationRunPlanTargetMode(value.trace.targetMode) &&
     typeof value.trace.providerCalled === "boolean" &&
     typeof value.trace.persisted === "boolean" &&
-    value.trace.persistedRunMetadata === false &&
+    typeof value.trace.persistedRunMetadata === "boolean" &&
     value.trace.persistedPrompts === false &&
     value.trace.persistedRawProviderResponses === false &&
     value.trace.apiKeyPersisted === false &&
@@ -3854,6 +4041,8 @@ function isProviderTranslationResponse(value: unknown): value is CoreProviderTra
     Array.isArray(value.segmentOrder) &&
     value.segmentOrder.every((segmentId) => typeof segmentId === "string") &&
     isRecord(value.translationsBySegmentId) &&
+    (value.unknownRunId === undefined || (value.segmentOrder.length === 1 &&
+      typeof value.unknownRunId === "string" && /^[a-f0-9]{32}$/i.test(value.unknownRunId))) &&
     Object.values(value.translationsBySegmentId).every(isProviderTranslationSegmentResult) &&
     Array.isArray(value.warnings) &&
     value.warnings.every(isProviderTranslationWarning) &&
@@ -4258,6 +4447,8 @@ function isCoreSegment(value: unknown): value is CoreSegmentDto {
     (typeof value.speakerId === "string" || value.speakerId === null) &&
     (typeof value.listenerId === "string" || value.listenerId === null) &&
     typeof value.mappingStatus === "string" &&
+    (value.inputRevision === undefined || validRevision(value.inputRevision)) &&
+    (value.translationRevision === undefined || validRevision(value.translationRevision)) &&
     isCoreTranslationStatus(value.translationStatus) &&
     isRecord(value.sourceRef) &&
     (typeof value.chapterContextId === "string" || value.chapterContextId === null) &&
@@ -4280,6 +4471,8 @@ function isCoreTranslation(value: unknown): value is CoreTranslationDto {
     typeof value.displayOrder === "number" &&
     typeof value.sourceText === "string" &&
     (typeof value.translatedText === "string" || value.translatedText === null) &&
+    (value.inputRevision === undefined || validRevision(value.inputRevision)) &&
+    (value.translationRevision === undefined || validRevision(value.translationRevision)) &&
     isCoreTranslationStatus(value.translationStatus) &&
     (typeof value.speakerId === "string" || value.speakerId === null) &&
     (typeof value.listenerId === "string" || value.listenerId === null) &&

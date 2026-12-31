@@ -28,14 +28,12 @@ type SegmentDetailPaneProps = {
   metadataEditor?: {
     enabled: boolean;
     segmentId?: string;
-    sourceText: string;
+    draft: SegmentMetadataDraft;
+    dirty: boolean;
+    onChange: (draft: SegmentMetadataDraft) => void;
+    onDiscard: () => void;
     importedSourceText: string;
     hasSourceCorrection: boolean;
-    translatedText: string;
-    segmentType: CoreSegmentType;
-    speakerId: string;
-    listenerId: string;
-    mappingStatus: CoreMappingStatus;
     characterOptions: CharacterCandidateOption[];
     isSaving: boolean;
     message: string;
@@ -84,37 +82,10 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
     translation: localizeDetailValue(language, detail.translation),
     workMemo: localizeDetailValue(language, detail.workMemo)
   };
-  const [draft, setDraft] = useState<SegmentMetadataDraft>({
-    sourceText: metadataEditor?.sourceText ?? "",
-    translatedText: metadataEditor?.translatedText ?? "",
-    segmentType: metadataEditor?.segmentType ?? "unknown",
-    speakerId: metadataEditor?.speakerId ?? "",
-    listenerId: metadataEditor?.listenerId ?? "",
-    mappingStatus: metadataEditor?.mappingStatus ?? "raw_imported"
-  });
-
-  useEffect(() => {
-    setDraft({
-      sourceText: metadataEditor?.sourceText ?? "",
-      translatedText: metadataEditor?.translatedText ?? "",
-      segmentType: metadataEditor?.segmentType ?? "unknown",
-      speakerId: metadataEditor?.speakerId ?? "",
-      listenerId: metadataEditor?.listenerId ?? "",
-      mappingStatus: metadataEditor?.mappingStatus ?? "raw_imported"
-    });
-  }, [
-    metadataEditor?.segmentId,
-    metadataEditor?.sourceText,
-    metadataEditor?.translatedText,
-    metadataEditor?.segmentType,
-    metadataEditor?.speakerId,
-    metadataEditor?.listenerId,
-    metadataEditor?.mappingStatus
-  ]);
-
   const canSave = Boolean(metadataEditor?.enabled && metadataEditor.segmentId && !metadataEditor.isSaving);
   const editingDisabled = !metadataEditor?.enabled || metadataEditor.isSaving;
-  const isDirty = metadataEditor ? !draftMatchesEditor(draft, metadataEditor) : false;
+  const isDirty = metadataEditor?.dirty;
+  const draft = metadataEditor?.draft;
 
   return (
     <>
@@ -147,7 +118,7 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
           </div>
         </>
       ) : null}
-      {activeSection === "edit" && metadataEditor ? (
+      {activeSection === "edit" && metadataEditor && draft ? (
         <div className="metadata-editor">
           <div className="metadata-editor-head">
             <strong>{t("segments.detail.editTitle")}</strong>
@@ -168,7 +139,7 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
                 className="textarea"
                 disabled={editingDisabled}
                 id="segment-source-text"
-                onChange={(event) => setDraft((current) => ({ ...current, sourceText: event.target.value }))}
+                onChange={(event) => metadataEditor.onChange({ ...draft, sourceText: event.target.value })}
                 rows={4}
                 value={draft.sourceText}
               />
@@ -198,7 +169,7 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
               className="textarea"
               disabled={editingDisabled}
               id="segment-translated-text"
-              onChange={(event) => setDraft((current) => ({ ...current, translatedText: event.target.value }))}
+              onChange={(event) => metadataEditor.onChange({ ...draft, translatedText: event.target.value })}
               placeholder={t("segments.detail.translationPlaceholder")}
               rows={5}
               value={draft.translatedText}
@@ -210,7 +181,7 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
               className="select"
               disabled={editingDisabled}
               id="segment-type"
-              onChange={(event) => setDraft((current) => ({ ...current, segmentType: event.target.value as CoreSegmentType }))}
+              onChange={(event) => metadataEditor.onChange({ ...draft, segmentType: event.target.value as CoreSegmentType })}
               value={draft.segmentType}
             >
               {segmentTypeOptions.map((option) => (
@@ -226,7 +197,7 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
               className="select"
               disabled={editingDisabled}
               id="mapping-status"
-              onChange={(event) => setDraft((current) => ({ ...current, mappingStatus: event.target.value as CoreMappingStatus }))}
+              onChange={(event) => metadataEditor.onChange({ ...draft, mappingStatus: event.target.value as CoreMappingStatus })}
               value={draft.mappingStatus}
             >
               {mappingStatusOptions.map((option) => (
@@ -239,7 +210,7 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
               disabled={editingDisabled}
               fieldId="speaker-id"
               label={t("segments.detail.speaker")}
-              onChange={(value) => setDraft((current) => ({ ...current, speakerId: value }))}
+              onChange={(value) => metadataEditor.onChange({ ...draft, speakerId: value })}
               options={metadataEditor.characterOptions}
               resetKey={`${metadataEditor.segmentId ?? "none"}:speaker`}
               value={draft.speakerId}
@@ -248,7 +219,7 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
               disabled={editingDisabled}
               fieldId="listener-id"
               label={t("segments.detail.listener")}
-              onChange={(value) => setDraft((current) => ({ ...current, listenerId: value }))}
+              onChange={(value) => metadataEditor.onChange({ ...draft, listenerId: value })}
               options={metadataEditor.characterOptions}
               resetKey={`${metadataEditor.segmentId ?? "none"}:listener`}
               value={draft.listenerId}
@@ -258,6 +229,11 @@ export function SegmentDetailPane({ activeSection = "read", detail = selectedSeg
             <button className="primary-button" disabled={!canSave} onClick={() => metadataEditor.onSave(draft)} type="button">
               {metadataEditor.isSaving ? t("segments.detail.saving") : t("segments.detail.saveProject")}
             </button>
+            {isDirty && (
+              <button disabled={editingDisabled} onClick={metadataEditor.onDiscard} type="button">
+                {t("segments.detail.discard")}
+              </button>
+            )}
             <span className="muted small">{metadataEditor.enabled ? metadataEditor.message : t("segments.detail.saveUnavailable")}</span>
           </div>
         </div>
@@ -359,20 +335,6 @@ function CharacterIdField({
         </div>
       </div>
     </>
-  );
-}
-
-function draftMatchesEditor(
-  draft: SegmentMetadataDraft,
-  metadataEditor: NonNullable<SegmentDetailPaneProps["metadataEditor"]>
-): boolean {
-  return (
-    draft.segmentType === metadataEditor.segmentType &&
-    draft.sourceText === metadataEditor.sourceText &&
-    draft.translatedText === metadataEditor.translatedText &&
-    draft.speakerId === metadataEditor.speakerId &&
-    draft.listenerId === metadataEditor.listenerId &&
-    draft.mappingStatus === metadataEditor.mappingStatus
   );
 }
 

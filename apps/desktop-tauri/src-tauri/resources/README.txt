@@ -1,4 +1,4 @@
-MILFIYU 0.1.0  |  Windows x64  |  Public Preview
+MILFIYU 0.2.0  |  Windows x64  |  Public Preview
 日本語の後に英語の案内があります。English follows Japanese.
 
 日本語
@@ -11,12 +11,12 @@ AI は任意です。開発ツールやモデルを別途入れなくても手�
 
 配布元とインストール
 --------------------
-公式 GitHub の Releases で 0.1.0 を開き、Assets から次の2点を取得します。
-  Milfiyu_0.1.0_x64-setup.exe
+公式 GitHub の Releases で 0.2.0 を開き、Assets から次の2点を取得します。
+  Milfiyu_0.2.0_x64-setup.exe
   SHA256SUMS.txt
 実行前に、両方を保存したフォルダーで PowerShell を開きます。
 
-  (Get-FileHash -LiteralPath .\Milfiyu_0.1.0_x64-setup.exe -Algorithm SHA256).Hash
+  (Get-FileHash -LiteralPath .\Milfiyu_0.2.0_x64-setup.exe -Algorithm SHA256).Hash
 
 64桁の値をリリース本文と SHA256SUMS.txt のインストーラーの値と照合します。
 値が一致しても発行元は証明できません。
@@ -36,11 +36,10 @@ Windows x64 版の Core を使うために Visual C++ ランタイムを別途�
   Wait at the North Gate.
   I'll bring the map.
 
-1. ダッシュボードで作品名、原文言語（英語）、翻訳先言語（日本語）、
-   新しい空のフォルダーを指定して「プロジェクトを作成」を押します。
+1. ダッシュボードで「新規プロジェクト」を開き、作品名、原文言語（英語）、翻訳先言語（日本語）を指定します。
+   「参照」で保存場所の親フォルダーを選び、作成先を確認して「作成」を押します。
 2. インポートで TXT を選び、gate.txt を指定して「TXTを取り込む」を押します。
-3. レビューで1行目を選びます。「未翻訳」のまま「変更を保存」を押すと
-   入力した訳文が消えます。「北門で待っていてください。」と入力して
+3. レビューで1行目を選びます。「北門で待っていてください。」と入力して
    「確認済みにする」を押します。2行目も「地図は私が持っていきます。」
    と入力し、「確認済みにする」を押します。
 4. エクスポートで CSV と「レビュー済みのみ」を選び、「プレビューを実行」で
@@ -83,9 +82,11 @@ AI 翻訳のプレビューでも、保存前に原文を接続先に送りま�
 送信内容には周辺の文、人物、関係性、用語、場面の情報が含まれることがあります。
 ローカルで完結させる場合は外部に転送しないモデルと接続先を使ってください。
 接続先やモデル名は保存できます。API キーは再起動時に再入力します。
-バックアップを取るときはアプリを閉じ、project.db、project.meta.json、exports を
-含むプロジェクトフォルダー全体をコピーします。再開するときは
-「プロジェクトを開く」でフォルダーを指定します。
+更新前にアプリを閉じ、作品フォルダー全体を別の場所にコピーしてください。
+ダッシュボードから保存済みの作品をバックアップし、別フォルダーへ復元できます。
+自動バックアップは作品ごとに有効にします。初期状態はオフです。
+バックアップは暗号化されません。未保存の編集、取込元の原稿、出力は含まれません。
+1行だけ戻すときはレビューの「訳文の変更履歴」を開いてください。
 旧開発版 DB の移行・修復には未対応です。旧版を保管し、新規に原稿を取り込みます。
 自動更新はありません。複雑な書式は出力を確認してください。
 通常の不具合は公式 GitHub の Issues へ。脆弱性は Security and quality の
@@ -105,15 +106,15 @@ without an AI account, a model or development tools.
 
 Download and install
 --------------------
-Open version 0.1.0 under Releases on the official MILFIYU GitHub repository.
+Open version 0.2.0 under Releases on the official MILFIYU GitHub repository.
 Download both assets to the same folder.
 
-  Milfiyu_0.1.0_x64-setup.exe
+  Milfiyu_0.2.0_x64-setup.exe
   SHA256SUMS.txt
 
 Before running the installer, open PowerShell there and run
 
-  (Get-FileHash -LiteralPath .\Milfiyu_0.1.0_x64-setup.exe -Algorithm SHA256).Hash
+  (Get-FileHash -LiteralPath .\Milfiyu_0.2.0_x64-setup.exe -Algorithm SHA256).Hash
 
 Match all 64 characters against the release notes and the installer entry in
 SHA256SUMS.txt. A match cannot establish who published the file.
@@ -134,11 +135,10 @@ Use Notepad to save these lines as gate.txt in UTF-8.
   Wait at the North Gate.
   I'll bring the map.
 
-1. In Dashboard, enter a title, choose English to Japanese, pick a new
-   empty folder and click Create project.
+1. In Dashboard, select New project. Enter a title and choose English to Japanese.
+   Browse to a parent folder, check the resulting path and click Create.
 2. In Import, select TXT and gate.txt. Click Import TXT.
-3. In Review, select row one. Save changes clears the translation if the
-   status is Untranslated. Enter 北門で待っていてください。 and click
+3. In Review, select row one. Enter 北門で待っていてください。 and click
    Mark as reviewed. Repeat for row two with 地図は私が持っていきます。
 4. In Export, choose CSV and Reviewed only. Click Run preview. Expect two
    eligible rows. Click Export CSV to write the file under exports in your
@@ -181,8 +181,11 @@ Storage, backup and support
 Requests can include nearby lines, characters, relationships, terms and scene
 notes. For local work use an endpoint and model that do not forward requests.
 You can save the endpoint and model name. Re-enter API keys after restarting.
-Close MILFIYU before copying the entire project folder, including project.db,
-project.meta.json and exports. Select the folder with Open project to resume.
+Before upgrading, close MILFIYU and copy the entire project folder elsewhere.
+Use Dashboard to back up saved work and restore it into a new folder.
+Automatic backups are off by default. Enable them for each project as needed.
+Backups are unencrypted and exclude unsaved edits, original files and exports.
+To restore one row, open its translation history in Review.
 Older development databases have no automatic migration or repair. Keep a copy
 and import the original text into a new project. Check complex formatting
 after export. There is no automatic update.

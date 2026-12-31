@@ -4,6 +4,7 @@ use super::engine::{
 };
 use super::{is_han_ideograph, QaFinding, QaTarget};
 use serde_json::Value;
+mod character_names;
 mod dialogue_quotes;
 pub(super) use dialogue_quotes::{assess_dialogues, DialogueEvidence};
 
@@ -13,6 +14,7 @@ pub(crate) static CHECKERS: &[&dyn QaChecker] = &[
     &ForbidKanji,
     &MandatoryTerms,
     &dialogue_quotes::DialogueQuotes,
+    &character_names::CharacterNames,
 ];
 fn no_parameters(value: &Value) -> bool {
     value.as_object().is_some_and(|m| m.is_empty())
@@ -42,6 +44,7 @@ impl QaChecker for ForbidKanji {
             vec![]
         } else {
             vec![QaFinding {
+                glossary_target: None,
                 rule_id: None,
                 code: "forbidden_kanji",
                 characters: Some(sample),
@@ -77,6 +80,7 @@ impl QaChecker for MandatoryTerms {
             .iter()
             .filter(|(_, required)| !text.contains(required.as_str()))
             .map(|(source, required)| QaFinding {
+                glossary_target: None,
                 rule_id: None,
                 code: "missing_required_term",
                 characters: None,

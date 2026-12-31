@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { AutomaticBackupProvider } from "./components/AutomaticBackup";
 import {
   clearLastProject,
   createProject,
@@ -37,18 +38,18 @@ import { ChapterSceneContextScreen } from "./screens/ChapterSceneContextScreen";
 import { CharacterScreen } from "./screens/CharacterScreen";
 import { RelationshipScreen } from "./screens/RelationshipScreen";
 import { GlossaryScreen } from "./screens/GlossaryScreen";
-import { ReviewScreen } from "./screens/ReviewScreen";
+import { ReviewScreen, type ReviewScreenHandle } from "./screens/ReviewScreen";
 import { ExportScreen } from "./screens/ExportScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import {
-  clearTauriLastProjectPath,
+  updateProjectHistory,
+  type ProjectHistory,
+  type HistoryRequest,
   isTauriRuntime,
   readTauriAppInfo,
   readTauriAppPreferences,
   readTauriCoreConnection,
-  readTauriLastProjectPath,
   saveTauriAppPreferences,
-  saveTauriLastProjectPath,
   type TauriAppInfo
 } from "./tauriCore";
 import type {
@@ -87,6 +88,7 @@ const initialLastProjectState: LastProjectDevState = {
 export default function App() {
   const [isTauriCoreRuntime] = useState(() => isTauriRuntime());
   const [activeScreen, setActiveScreen] = useState<ScreenId>("dashboard");
+  const reviewRef = useRef<ReviewScreenHandle>(null);
   const [appPreferences, setAppPreferences] = useState<AppPreferences>(defaultAppPreferences);
   const segmentPageSize = appPreferences.segmentTable.pageSize;
   const segmentPageSizeRef = useRef(segmentPageSize);
@@ -122,7 +124,8 @@ export default function App() {
   const [lastProjectState, setLastProjectState] = useState<LastProjectDevState>(initialLastProjectState);
   const coreConnectionRef = useRef(coreConnection);
   const lastProjectPathRef = useRef(coreConnection.projectPath);
-  const lastProjectLoadedKeyRef = useRef<string | null>(null);
+  const [history, setHistory] = useState<ProjectHistory>({ recent: [], lastCreateParent: null, defaultParent: null });
+  const [projectAction, setProjectAction] = useState<"new" | "open" | null>(null);
   const nextProjectResetMessageRef = useRef<string | null>(null);
   const lastProjectRequestSequenceRef = useRef(0);
   const projectRequestSequenceRef = useRef(0);
@@ -322,203 +325,63 @@ export default function App() {
     nextProjectResetMessageRef.current = null;
   }, [coreConnection.projectPath]);
 
+  const updateHistory = async (request: HistoryRequest) => {
+    const id = ++lastProjectRequestSequenceRef.current;
+    setLastProjectState(current => ({ ...current, status: "loading" }));
+    try {
+      let next: ProjectHistory;
+      if (isTauriCoreRuntime) {
+        next = await updateProjectHistory(request);
+      } else {
+        const response = request.action === "opened"
+          ? await setLastProject(coreConnection, { projectPath: request.path })
+          : request.action === "read" ? await getLastProject(coreConnection) : await clearLastProject(coreConnection);
+        next = {
+          recent: response.lastProjectPath ? [{ projectPath: response.lastProjectPath, updatedAt: response.updatedAt ?? "" }] : [],
+          defaultParent: null,
+          lastCreateParent: null
+        };
+      }
+      if (id !== lastProjectRequestSequenceRef.current) return;
+      setHistory(next);
+      const first = next.recent[0];
+      setLastProjectState({ status: first ? "restored" : "empty", path: first?.projectPath ?? null, updatedAt: first?.updatedAt ?? null, message: "" });
+    } catch {
+      if (id === lastProjectRequestSequenceRef.current) {
+        setLastProjectState(current => ({ ...current, status: "error" }));
+      }
+    }
+  };
+
   useEffect(() => {
-    const baseUrl = coreConnection.baseUrl.trim();
-    const token = coreConnection.token.trim();
-
-    if (coreConnection.managedByTauri && coreConnection.status !== "connected") {
-      logDiagnostic("last_project.restore.skipped_core_not_ready", {
-        status: coreConnection.status,
-        endpoint: safeUrlHostPort(baseUrl)
-      });
-      return;
+    if (coreConnection.baseUrl.trim() && coreConnection.token.trim() &&
+        (!coreConnection.managedByTauri || coreConnection.status === "connected")) {
+      void updateHistory({ action: "read" });
     }
+    return () => { lastProjectRequestSequenceRef.current += 1; };
+  }, [coreConnection.baseUrl, coreConnection.token, coreConnection.status, coreConnection.managedByTauri]);
 
-    if (!baseUrl || !token) {
-      return;
-    }
-
-    const loadKey = `${baseUrl}|${token}`;
-
-    if (lastProjectLoadedKeyRef.current === loadKey) {
-      logDiagnostic("last_project.restore.skipped_already_loaded", {
-        endpoint: safeUrlHostPort(baseUrl)
-      });
-      return;
-    }
-
-    const requestId = ++lastProjectRequestSequenceRef.current;
-    let isCancelled = false;
-    logDiagnostic("last_project.restore.start", {
-      requestId,
-      endpoint: safeUrlHostPort(baseUrl)
-    });
-    setLastProjectState((current) => ({
-      ...current,
-      status: "loading",
-      message: "前回のプロジェクト保存場所を読込中"
-    }));
-
-    const loadLastProject = isTauriCoreRuntime
-      ? readTauriLastProjectPath()
-      : getLastProject({ baseUrl, token });
-
-    loadLastProject
-      .then((response) => {
-        if (isCancelled) {
-          warnDiagnostic("last_project.restore.ignored_stale", {
-            requestId,
-            endpoint: safeUrlHostPort(baseUrl)
-          });
-          return;
-        }
-
-        lastProjectLoadedKeyRef.current = loadKey;
-
-        if (!response) {
-          setLastProjectState({
-            status: "empty",
-            message: "保存された前回のプロジェクト保存場所はありません",
-            path: null,
-            updatedAt: null
-          });
-          return;
-        }
-
-        if (!response.lastProjectPath) {
-          logDiagnostic("last_project.restore.empty", {
-            requestId,
-            endpoint: safeUrlHostPort(baseUrl)
-          });
-          setLastProjectState({
-            status: "empty",
-            message: "保存された前回のプロジェクト保存場所はありません",
-            path: null,
-            updatedAt: null
-          });
-          return;
-        }
-
-        logDiagnostic("last_project.restore.success", {
-          requestId,
-          endpoint: safeUrlHostPort(baseUrl),
-          project: safePathLabel(response.lastProjectPath)
-        });
-        setLastProjectState({
-          status: "restored",
-          message: translate(appPreferences.language, "dashboard.previousProject.loaded"),
-          path: response.lastProjectPath,
-          updatedAt: response.updatedAt
-        });
-
-        setCoreConnection((current) => {
-          if (current.projectPath.trim()) {
-            return current;
-          }
-
-          nextProjectResetMessageRef.current =
-            translate(appPreferences.language, "dashboard.previousProject.restoredOpenProject");
-
-          return {
-            ...current,
-            projectPath: response.lastProjectPath ?? current.projectPath
-          };
-        });
-      })
-      .catch((error) => {
-        if (isCancelled) {
-          warnDiagnostic("last_project.restore.failure_ignored_stale", {
-            requestId,
-            endpoint: safeUrlHostPort(baseUrl),
-            error: safeErrorDetails(error)
-          });
-          return;
-        }
-
-        warnDiagnostic("last_project.restore.failure", {
-          requestId,
-          endpoint: safeUrlHostPort(baseUrl),
-          error: safeErrorDetails(error)
-        });
-        setLastProjectState({
-          status: "error",
-          message: error instanceof Error
-            ? localizeKnownErrorMessage(appPreferences.language, error.message)
-            : translate(appPreferences.language, "shared.error.lastProjectPersistenceFailed"),
-          path: null,
-          updatedAt: null
-        });
-      });
-
-    return () => {
-      isCancelled = true;
+  useEffect(() => {
+    if (!isTauriCoreRuntime || (activeScreen !== "dashboard" && activeScreen !== "review")) return;
+    const shortcut = (event: KeyboardEvent) => {
+      const mac = /Mac/.test(navigator.platform);
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey || event.shiftKey ||
+          (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey) ||
+          document.querySelector("dialog[open], [aria-modal=true], [data-project-busy=true]")) return;
+      const key = event.key.toLowerCase();
+      if (key !== "n" && key !== "o") return;
+      event.preventDefault();
+      if (coreConnection.status !== "connected" || lastProjectState.status === "loading") return;
+      const proceed = () => {
+        setActiveScreen("dashboard");
+        setProjectAction(key === "o" ? "open" : "new");
+      };
+      if (reviewRef.current) reviewRef.current.requestLeave(proceed);
+      else proceed();
     };
-  }, [appPreferences.language, coreConnection.baseUrl, coreConnection.status, coreConnection.token, isTauriCoreRuntime]);
-
-  const saveLastProjectPath = async (projectPath: string) => {
-    if (coreConnection.managedByTauri && coreConnection.status !== "connected") {
-      return;
-    }
-
-    try {
-      const response = isTauriCoreRuntime
-        ? await saveTauriLastProjectPath(projectPath)
-        : await setLastProject(coreConnection, { projectPath });
-      if (!response) {
-        return;
-      }
-      setLastProjectState({
-        status: "saved",
-        message: translate(appPreferences.language, "dashboard.previousProject.saved"),
-        path: response.lastProjectPath,
-        updatedAt: response.updatedAt
-      });
-    } catch (error) {
-      setLastProjectState({
-        status: "error",
-        message: error instanceof Error
-          ? localizeKnownErrorMessage(appPreferences.language, error.message)
-          : translate(appPreferences.language, "shared.error.lastProjectPersistenceFailed"),
-        path: projectPath,
-        updatedAt: null
-      });
-    }
-  };
-
-  const clearSavedLastProjectPath = async () => {
-    if (coreConnection.managedByTauri && coreConnection.status !== "connected") {
-      setLastProjectState((current) => ({
-        ...current,
-        status: "loading",
-        message: "Core起動中です。少し待ってから再実行してください。"
-      }));
-      return;
-    }
-
-    try {
-      const response = isTauriCoreRuntime
-        ? await clearTauriLastProjectPath()
-        : await clearLastProject(coreConnection);
-      if (!response) {
-        return;
-      }
-      setLastProjectState({
-        status: "cleared",
-        message: "保存されたプロジェクト保存場所をクリアしました。",
-        path: response.lastProjectPath,
-        updatedAt: response.updatedAt
-      });
-      lastProjectLoadedKeyRef.current = null;
-    } catch (error) {
-      setLastProjectState((current) => ({
-        ...current,
-        status: "error",
-        message: error instanceof Error
-          ? localizeKnownErrorMessage(appPreferences.language, error.message)
-          : translate(appPreferences.language, "shared.error.lastProjectPersistenceFailed")
-      }));
-    }
-  };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [activeScreen, isTauriCoreRuntime, coreConnection.status, lastProjectState.status]);
 
   const loadCoreSegments = async (
     successMessage?: string,
@@ -591,7 +454,8 @@ export default function App() {
     });
   };
 
-  const applyOpenedProject = (project: CoreProjectDto, actionLabel: string) => {
+  const applyOpenedProject = (project: CoreProjectDto, created: boolean) => {
+    const actionLabel = created ? "プロジェクトを作成しました" : "プロジェクトを開きました";
     logDiagnostic("project.apply_opened", {
       project: safePathLabel(project.projectPath),
       action: actionLabel
@@ -606,16 +470,12 @@ export default function App() {
       message: `${actionLabel}: ${project.displayName}`
     }));
     resetProjectScopedSegmentState(resetMessage);
-    setLastProjectState((current) =>
-      current.status === "error"
-        ? {
-            ...current,
-            status: "restored",
-            message: "プロジェクトを開いたため、前回プロジェクトの接続エラーをクリアしました。",
-            path: project.projectPath
-          }
-        : current
-    );
+    void updateHistory({
+      action: "opened",
+      path: project.projectPath,
+      created,
+      languages: { source: project.sourceLanguage, target: project.targetLanguage }
+    });
   };
 
   const createCoreProject = async (request: CoreProjectCreateRequest): Promise<CoreProjectResponse> => {
@@ -640,7 +500,7 @@ export default function App() {
       });
       throw error;
     }
-    if (requestConnectionKey !== coreConnectionKey(coreConnectionRef.current)) {
+    if (requestId !== projectRequestSequenceRef.current || requestConnectionKey !== coreConnectionKey(coreConnectionRef.current)) {
       warnDiagnostic("project.create.ignored_stale_connection", {
         requestId,
         endpoint: safeUrlHostPort(coreConnection.baseUrl),
@@ -654,8 +514,7 @@ export default function App() {
       endpoint: safeUrlHostPort(coreConnection.baseUrl),
       project: safePathLabel(response.project.projectPath)
     });
-    applyOpenedProject(response.project, "プロジェクトを作成しました");
-    void saveLastProjectPath(response.project.projectPath);
+    applyOpenedProject(response.project, true);
     return response;
   };
 
@@ -681,7 +540,7 @@ export default function App() {
       });
       throw error;
     }
-    if (requestConnectionKey !== coreConnectionKey(coreConnectionRef.current)) {
+    if (requestId !== projectRequestSequenceRef.current || requestConnectionKey !== coreConnectionKey(coreConnectionRef.current)) {
       warnDiagnostic("project.open.ignored_stale_connection", {
         requestId,
         endpoint: safeUrlHostPort(coreConnection.baseUrl),
@@ -695,8 +554,7 @@ export default function App() {
       endpoint: safeUrlHostPort(coreConnection.baseUrl),
       project: safePathLabel(response.project.projectPath)
     });
-    applyOpenedProject(response.project, "プロジェクトを開きました");
-    void saveLastProjectPath(response.project.projectPath);
+    applyOpenedProject(response.project, false);
     return response;
   };
 
@@ -915,7 +773,10 @@ export default function App() {
         currentProject={currentProject}
         lastProjectState={lastProjectState}
         onCreateProject={createCoreProject}
-        onClearLastProjectPath={clearSavedLastProjectPath}
+        history={history}
+        onHistoryChange={updateHistory}
+        action={projectAction}
+        onActionHandled={() => setProjectAction(null)}
         onNavigate={setActiveScreen}
         onOpenProject={openCoreProject}
       />
@@ -975,7 +836,7 @@ export default function App() {
     characters: <CharacterScreen coreConnection={coreConnection} currentProject={currentProject} />,
     relations: <RelationshipScreen coreConnection={coreConnection} currentProject={currentProject} />,
     glossary: <GlossaryScreen coreConnection={coreConnection} currentProject={currentProject} />,
-    review: <ReviewScreen coreConnection={coreConnection} currentProject={currentProject} />,
+    review: <ReviewScreen ref={reviewRef} coreConnection={coreConnection} currentProject={currentProject} />,
     export: <ExportScreen coreConnection={coreConnection} currentProject={currentProject} />,
     appSettings: (
       <AppSettingsScreen
@@ -1009,9 +870,15 @@ export default function App() {
         coreStatus={coreConnection.status}
         currentProject={currentProject}
         navItems={navItems}
-        onNavigate={setActiveScreen}
+        onNavigate={(next) => {
+          if (next === activeScreen) return;
+          if (reviewRef.current) reviewRef.current.requestLeave(() => setActiveScreen(next));
+          else setActiveScreen(next);
+        }}
       >
-        {screen}
+        <AutomaticBackupProvider config={coreConnection} project={currentProject}>
+          {screen}
+        </AutomaticBackupProvider>
       </AppShell>
     </I18nProvider>
   );

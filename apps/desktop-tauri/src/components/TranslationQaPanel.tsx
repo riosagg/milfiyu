@@ -4,6 +4,7 @@ import type { CoreClientConfig } from "../api/coreClient";
 import { useI18n, type I18nKey } from "../i18n";
 
 const reasonKeys: Record<string, I18nKey> = {
+  no_character_names: "qa.reason.noNames",
   outside_scope: "qa.reason.outsideScope",
   translation_unavailable: "qa.reason.noTranslation",
   result_unavailable: "qa.reason.noResult",
@@ -16,9 +17,38 @@ const reasonKeys: Record<string, I18nKey> = {
 };
 
 const evidenceKeys: Record<string, I18nKey> = {
+  character_names: "qa.requiresNames",
   saved_dialogue: "qa.requiresDialogue",
   applied_mandatory_terms: "qa.requiresTerms"
 };
+
+type NamePair = [string, string];
+function NameAliases({ pairs, busy, onChange }: {
+  pairs: NamePair[]; busy: boolean; onChange: (next: NamePair[]) => void;
+}) {
+  const { t } = useI18n();
+  const [name, setName] = useState("");
+  const [alias, setAlias] = useState("");
+  const next: NamePair[] = [...pairs, [name.trim(), alias.trim()]];
+  const full = pairs.length >= 16 || new TextEncoder().encode(JSON.stringify({allowedAliases: next})).length > 4096;
+  const duplicate = pairs.some(([n, a]) => n === name.trim() && a === alias.trim());
+  return <details>
+    <summary>{t("qa.aliases", { count: pairs.length })}</summary>
+    {pairs.map(([n, a], i) => <div className="qa-controls" key={i}>
+      <span>{n} → {a}</span>
+      <button type="button" disabled={busy} onClick={() => onChange(pairs.filter((_, j) => i !== j))}>{t("qa.removeAlias")}</button>
+    </div>)}
+    <div className="qa-controls qa-name-inputs">
+      <input className="input" disabled={busy} value={name} onChange={e => setName(e.target.value)}
+        aria-label={t("qa.registeredName")} placeholder={t("qa.registeredName")} />
+      <input className="input" disabled={busy} value={alias} onChange={e => setAlias(e.target.value)}
+        aria-label={t("qa.allowedName")} placeholder={t("qa.allowedName")} />
+      <button type="button" disabled={busy || !name.trim() || !alias.trim() || duplicate || full}
+        onClick={() => { onChange(next); setName(""); setAlias(""); }}>{t("qa.addAlias")}</button>
+    </div>
+    {full && <p className="small">{t("qa.aliasLimit")}</p>}
+  </details>;
+}
 
 type Props = {
   connection: CoreClientConfig; projectPath: string; enabled: boolean; busy: boolean;
@@ -93,6 +123,10 @@ export function TranslationQaPanel({ connection, projectPath, enabled, busy, sel
         return <div className="qa-rule-editor" key={rule.id}>
           <strong>{index + 1}. {descriptor ? language === "ja" ? descriptor.label.ja : descriptor.label.en : t("qa.unknownChecker")}</strong>
           <p className="muted small">{t(evidenceKeys[descriptor?.requires ?? ""] ?? "qa.requiresExplicit")}</p>
+          {rule.checker === "character_names" && <NameAliases busy={busy}
+            pairs={(rule.parameters?.allowedAliases ?? []) as NamePair[]}
+            onChange={pairs => onConfigurationChange({ ...configuration, rules: configuration.rules.map(r =>
+              r.id === rule.id ? { ...r, parameters: pairs.length ? { allowedAliases: pairs } : {} } : r) })} />}
           <div className="qa-controls">
             <button type="button" disabled={busy} aria-pressed={application?.scope.type === "targets"} onClick={() => setApplication(rule.id, false)}>{t("qa.allTargets")}</button>
             <button type="button" disabled={busy || !selectedIds.length} onClick={() => setApplication(rule.id, true)}>{t("qa.useSelected")}</button>
@@ -121,8 +155,8 @@ export function QaReportView({ report, checkers = [] }: { report: CoreQaReport; 
   useEffect(() => setPage(0), [report]);
   const c = report.completion;
   const rows = report.segments.filter(row => (row.state !== "available" && row.state !== "skipped") || row.findings.length || row.ruleResults?.some(r=>r.status!=="checked"));
-  // Most rows are outside multi-line quotations. Keep findings on the first page.
-  if (report.configuration?.rules.some(rule => rule.checker === "dialogue_quotes")) {
+  // Keep findings ahead of rows with no applicable names or dialogue.
+  if (report.configuration?.rules.some(rule => rule.checker === "dialogue_quotes" || rule.checker === "character_names")) {
     rows.sort((a, b) => Number(b.findings.length > 0) - Number(a.findings.length > 0));
   }
   const findings = report.segments.reduce((n, row) => n + row.findings.length, 0);
@@ -155,7 +189,11 @@ export function QaReportView({ report, checkers = [] }: { report: CoreQaReport; 
         <strong>{t(row.displayOrderNumber === null ? "qa.targetNumber" : "qa.rowNumber", { number: row.displayOrderNumber ?? position })} — {t(stateKeys[row.state])}</strong>
         {row.findings.map((finding, index) => {
           let message = t("qa.genericFinding");
-          if (finding.code === "unbalanced_dialogue_quotes") {
+          if (finding.code === "character_glossary_conflict") {
+            message = t("qa.nameConflict", { source: finding.sourceTerm ?? "", target: finding.targetTerm ?? "", glossary: finding.glossaryTarget ?? "" });
+          } else if (finding.code === "missing_character_name") {
+            message = t("qa.nameMissing", { source: finding.sourceTerm ?? "", target: finding.targetTerm ?? "" });
+          } else if (finding.code === "unbalanced_dialogue_quotes") {
             message = t("qa.dialogueFinding");
           } else if (finding.code === "forbidden_kanji") {
             message = t("qa.kanjiFinding", { characters: finding.characters ?? "" });

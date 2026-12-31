@@ -1,13 +1,15 @@
 [package]
 name = "core-server"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.90"
 license-file = "../LICENSE"
 
 [dependencies]
 quick-xml = { version = "0.42.0", default-features = false }
-rusqlite = { version = "0.41.1", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.41.1", features = ["bundled", "hooks", "backup"] }
+# Already used by rustls. Stream backup checksums without a second crypto backend.
+ring = { version = "0.17.14", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls-no-provider"] }

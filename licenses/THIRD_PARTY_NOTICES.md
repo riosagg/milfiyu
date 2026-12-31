@@ -23,6 +23,7 @@ MILFIYU source code and documentation are made available under the MILFIYU Commu
 | Core sidecar | quick-xml | 0.42.0 | MIT |
 | Core sidecar (Windows) | windows-sys | 0.61.2 | MIT OR Apache-2.0 |
 | Core sidecar | rusqlite | 0.41.1 | MIT |
+| Core backup checksums and generation IDs | ring | 0.17.14 | Apache-2.0 AND ISC |
 | Core sidecar / desktop shell | serde | 1.0.229 | MIT OR Apache-2.0 |
 | Core sidecar / desktop shell | serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | Core sidecar | reqwest | 0.13.5 | MIT OR Apache-2.0 |

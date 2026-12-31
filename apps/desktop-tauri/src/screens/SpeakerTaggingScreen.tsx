@@ -68,6 +68,8 @@ export function SpeakerTaggingScreen({
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState("セグメント / キャラクターは未読込");
+  // Keep the read versions with the assignment even when its page is unloaded.
+  const assignmentVersions = useRef(new Map<string, { expectedRevision: number; expectedInputRevision: number }>());
   const [pendingSpeakers, setPendingSpeakers] = useState<PendingAssignmentMap>({});
   const [segmentTotal, setSegmentTotal] = useState(0);
   const [projectTotal, setProjectTotal] = useState(0);
@@ -193,6 +195,7 @@ export function SpeakerTaggingScreen({
     setCharacters([]);
     setWorkContexts([]);
     setSelectedSegmentId(undefined);
+    assignmentVersions.current.clear();
     setPendingSpeakers({});
     setSegmentTotal(0);
     setProjectTotal(0);
@@ -394,6 +397,12 @@ export function SpeakerTaggingScreen({
       return;
     }
 
+    if (!hasPendingAssignment(pendingSpeakers, selectedSegment.id)) {
+      assignmentVersions.current.set(selectedSegment.id, {
+        expectedRevision: selectedSegment.translationRevision ?? 0,
+        expectedInputRevision: selectedSegment.inputRevision ?? 0
+      });
+    }
     const nextPending = { ...pendingSpeakers, [selectedSegment.id]: speakerId };
     const nextSegmentId = advanceToNextUnset
       ? nextUnsetSegmentIdAfter(segments, selectedSegment.id, "speakerId", nextPending)
@@ -413,6 +422,7 @@ export function SpeakerTaggingScreen({
       return;
     }
 
+    assignmentVersions.current.clear();
     setPendingSpeakers({});
     setMessage("未保存の割り当てを破棄しました");
   };
@@ -439,12 +449,16 @@ export function SpeakerTaggingScreen({
     setIsSaving(true);
     setMessage("未保存の話者割り当てを保存中");
 
+    const versions = new Map(assignmentVersions.current);
     const remaining: PendingAssignmentMap = { ...pendingSpeakers };
     const updatedSegments: CoreSegmentDto[] = [];
 
     try {
       for (const [segmentId, speakerId] of entries) {
+        const original = versions.get(segmentId);
+        if (!original) throw new Error(t("segments.recovery.changed"));
         const response = await updateSegment(coreConnection, {
+          ...original,
           projectPath: coreConnection.projectPath,
           segmentId,
           speakerId
@@ -456,6 +470,7 @@ export function SpeakerTaggingScreen({
 
       if (!isCurrentSave()) return;
       setSegments((current) => applyUpdatedSegments(current, updatedSegments));
+      assignmentVersions.current.clear();
       setPendingSpeakers({});
       await refreshSegmentsAfterSave(`${entries.length}件の話者割り当てを保存しました`, generation);
     } catch (error) {

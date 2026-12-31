@@ -550,6 +550,177 @@ fn canonical_config(
 }
 
 #[test]
+fn translation_qa_names_respect_independent_surname_occurrences_in_both_languages() {
+    let project = create_test_project("names_overlap");
+    let source = import_three_test_segments(&project, "names_overlap");
+    let rows = all_test_segments(&project);
+    for (name, translation) in [
+        ("小林", "Kobayashi"),
+        ("林", "Hayashi"),
+        ("Kobayashi", "小林"),
+        ("Hayashi", "林"),
+    ] {
+        create_character(CharacterCreateRequest {
+            target_name: Some(translation.into()),
+            status: "manual_fixed".into(),
+            ..character_create_request(&project, name)
+        })
+        .unwrap();
+    }
+    for (row, (text, translated)) in rows.iter().zip([
+        ("小林が来た。", "Kobayashi arrived."),
+        ("小林と林が来た。", "Kobayashi arrived."),
+        ("Kobayashi and Hayashi arrived.", "小林が来た。"),
+    ]) {
+        update_segment_source_correction(source_correction_update_request(&project, &row.id, text))
+            .unwrap();
+        save_text(&project, &row.id, translated);
+    }
+    let config = serde_json::json!({"rules":[{"id":"names","checker":"character_names","parameters":{}}],
+        "applications":[{"ruleId":"names","scope":{"type":"targets"}}]});
+    let report = qa::check_current(current_request(
+        &project,
+        serde_json::json!({"qaConfig":config}),
+    ))
+    .unwrap();
+    assert!(report.segments[0].findings.is_empty());
+    for i in [1, 2] {
+        assert_eq!(report.segments[i].findings.len(), 1);
+        assert_eq!(
+            report.segments[i].findings[0].code,
+            "missing_character_name"
+        );
+    }
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_dir_all(project.project_path);
+}
+
+#[test]
+fn translation_qa_names_distinguish_conflict_omission_alias_and_speaker_only() {
+    let project = create_test_project("qa_names");
+    import_six_test_segments(&project, "qa_names");
+    let rows = all_test_segments(&project);
+    let person = create_character(CharacterCreateRequest {
+        target_name: Some("アリス".into()),
+        aliases: vec!["beta".into(), "delta".into()],
+        status: "manual_fixed".into(),
+        ..character_create_request(&project, "alpha")
+    })
+    .unwrap();
+    create_character(CharacterCreateRequest {
+        target_name: Some("仮名".into()),
+        status: "needs_review".into(),
+        ..character_create_request(&project, "epsilon")
+    })
+    .unwrap();
+    update_segment(SegmentUpdateRequest {
+        speaker_id: Some(Some(person.id)),
+        ..segment_update_request(&project, &rows[2].id)
+    })
+    .unwrap();
+    update_segment_source_correction(source_correction_update_request(
+        &project,
+        &rows[5].id,
+        "alpha appears",
+    ))
+    .unwrap();
+    for (source, target, status) in [
+        ("alpha", "別訳", "confirmed"),
+        ("beta", "アリス", "manual_fixed"),
+        ("delta", "仮訳", "needs_review"),
+    ] {
+        create_glossary_term(GlossaryCreateRequest {
+            target_term: Some(target.into()),
+            status: status.into(),
+            ..glossary_create_request(&project, source)
+        })
+        .unwrap();
+    }
+    let preview =
+        build_context_preview(context_preview_request(&project, vec![rows[0].id.clone()])).unwrap();
+    assert_eq!(preview.name_conflicts.len(), 1);
+    assert_eq!(
+        preview.name_conflicts[0].glossary_target.as_deref(),
+        Some("別訳")
+    );
+    let preview =
+        build_context_preview(context_preview_request(&project, vec![rows[1].id.clone()])).unwrap();
+    assert!(preview.name_conflicts.is_empty()); // alpha is only a neighbor
+    for (row, text) in rows
+        .iter()
+        .zip(["別訳", "beta", "地の文", "アリちゃん", "まだ", "アリス"])
+    {
+        save_text(&project, &row.id, text);
+    }
+    let config = serde_json::json!({"rules":[{"id":"name","checker":"character_names","parameters":{"allowedAliases":[["アリス","アリちゃん"]]}}],
+        "applications":[{"ruleId":"name","scope":{"type":"targets"}}]});
+    let db = PathBuf::from(&project.project_path).join("project.db");
+    let before = fs::read(&db).unwrap();
+    let report = qa::check_current(current_request(
+        &project,
+        serde_json::json!({"qaConfig":config}),
+    ))
+    .unwrap();
+    let result = &report.segments;
+    assert_eq!(result[0].findings.len(), 1);
+    assert_eq!(result[0].findings[0].code, "character_glossary_conflict");
+    assert_eq!(result[1].findings[0].code, "missing_character_name");
+    assert_eq!(result[3].rule_results[0].status, "checked");
+    assert!(result[3].findings.is_empty());
+    for i in [2, 4] {
+        assert_eq!(result[i].rule_results[0].reason, Some("no_character_names"));
+        assert!(result[i].findings.is_empty());
+    }
+    assert_eq!(result[5].findings[0].code, "character_glossary_conflict");
+    assert!(result.iter().all(|r| r.checked_term_count == 0));
+    assert_eq!(before, fs::read(&db).unwrap());
+}
+
+#[test]
+fn translation_qa_names_check_only_sent_locks_and_never_send_qa_aliases() {
+    let project = create_test_project("qa_names_provider");
+    import_three_test_segments(&project, "qa_names_provider");
+    let rows = all_test_segments(&project);
+    create_character(CharacterCreateRequest {
+        target_name: Some("Alice".into()),
+        ..character_create_request(&project, "alpha")
+    })
+    .unwrap();
+    create_glossary_term(GlossaryCreateRequest {
+        target_term: Some("Other".into()),
+        status: "confirmed".into(),
+        ..glossary_create_request(&project, "alpha")
+    })
+    .unwrap();
+    for (characters, glossary, expected) in [
+        (true, true, Some("character_glossary_conflict")),
+        (true, false, Some("missing_character_name")),
+        (false, true, None),
+    ] {
+        let config = canonical_config(
+            serde_json::json!([{"id":"names","checker":"character_names","parameters":{"allowedAliases":[["Alice","QA_ONLY_ALIAS"]]}}]),
+            serde_json::json!([{"ruleId":"names","scope":{"type":"targets"}}]),
+        );
+        let content=serde_json::json!({"translations":[{"segmentId":rows[0].id,"translatedText":"No name"}]}).to_string();
+        let (url, server) = start_test_openai_provider_capture(content);
+        let response =
+            run_provider_translation_preview_batch(ProviderTranslationPreviewBatchRequest {
+                include_characters: characters,
+                include_glossary: glossary,
+                qa_config: Some(config),
+                ..provider_translation_batch_request(&project, vec![rows[0].id.clone()], url)
+            })
+            .unwrap();
+        let sent = server.join().unwrap();
+        assert!(!sent.contains("QA_ONLY_ALIAS") && !sent.contains("nameConflicts"));
+        assert_eq!(
+            response.qa.segments[0].findings.first().map(|f| f.code),
+            expected
+        );
+    }
+}
+
+#[test]
 fn translation_qa_scope_checks_reject_linked_project_files() {
     let project = create_test_project("qa_link_guard");
     import_three_test_segments(&project, "qa_link_guard");
@@ -785,6 +956,7 @@ fn translation_qa_checker_registration_does_not_require_translation_changes() {
         segment_id: "other".into(),
         display_order_number: None,
         mandatory_terms: vec![],
+        names: vec![],
         dialogue: None,
     };
     assert_eq!(

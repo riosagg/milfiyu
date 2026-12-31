@@ -358,6 +358,7 @@ pub(crate) fn save_export_preset(
         project_path: request.project_path,
     })?;
     let project_path = validated_project_path(&project.project_path)?;
+    let _reservation = crate::storage::reserve_project_write(&project_path)?;
     let mut meta = read_project_meta_json(&project_path)?;
     let mut presets = custom_export_presets_from_meta(&meta)?;
     let display_name = validate_export_preset_display_name(request.display_name)?;
@@ -447,6 +448,7 @@ pub(crate) fn delete_export_preset(
         project_path: request.project_path,
     })?;
     let project_path = validated_project_path(&project.project_path)?;
+    let _reservation = crate::storage::reserve_project_write(&project_path)?;
     let mut meta = read_project_meta_json(&project_path)?;
     let mut presets = custom_export_presets_from_meta(&meta)?;
     let preset_id = validate_export_preset_id(request.preset_id)?;

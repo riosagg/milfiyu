@@ -117,6 +117,7 @@ pub(crate) struct QaTarget {
     pub(crate) segment_id: String,
     pub(crate) display_order_number: Option<i64>,
     pub(crate) mandatory_terms: Vec<(String, String)>,
+    pub(crate) names: Vec<super::names::NameMatch>,
     pub(crate) dialogue: Option<checkers::DialogueEvidence>,
 }
 
@@ -128,6 +129,8 @@ pub(crate) struct QaFinding {
     pub(crate) characters: Option<String>,
     pub(crate) source_term: Option<String>,
     pub(crate) target_term: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) glossary_target: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -311,11 +314,35 @@ pub(crate) fn preview_report(
     )
 }
 
-// Freeze only the exact mandatory source hits in the actual outgoing context.
+// Freeze each row's evidence from the actual outgoing context.
 // Never reconstruct historical applicability from a later Context Estimate.
-pub(crate) fn freeze_prompt_targets(ids: &[String], context: Option<&Value>) -> Vec<QaTarget> {
-    ids.iter()
-        .map(|id| {
+pub(crate) fn freeze_prompt_targets<'a>(
+    sources: impl Iterator<Item = (&'a String, &'a str)>,
+    context: Option<&Value>,
+    configuration: &QaConfiguration,
+) -> Vec<QaTarget> {
+    let mut names = super::names::NameIndex::default();
+    if configuration.needs("character_names") {
+        if let Some(locks) =
+            context.and_then(|c| c["nameLockPolicy"]["characterNameLocks"].as_array())
+        {
+            for lock in locks.iter().filter(|l| l["contextStrength"] == "strong") {
+                let Some(target) = lock["targetName"].as_str() else {
+                    continue;
+                };
+                if let Some(source) = lock["sourceName"].as_str() {
+                    names.add(source, target);
+                }
+                if let Some(aliases) = lock["aliases"].as_array() {
+                    for alias in aliases.iter().filter_map(Value::as_str) {
+                        names.add(alias, target);
+                    }
+                }
+            }
+        }
+    }
+    sources
+        .map(|(id, source_text)| {
             let mut terms = Vec::new();
             if let Some(context) = context {
                 let app = context["layerApplications"]["targets"]
@@ -366,6 +393,7 @@ pub(crate) fn freeze_prompt_targets(ids: &[String], context: Option<&Value>) -> 
             QaTarget {
                 segment_id: id.clone(),
                 display_order_number: None,
+                names: names.matches(source_text, &terms),
                 mandatory_terms: terms,
                 dialogue: None,
             }
@@ -484,7 +512,9 @@ pub(crate) fn check_current_with_preview(
     }
     let ids: Vec<_> = records.iter().map(|r| r.0.clone()).collect();
     let mut terms = HashMap::<String, Vec<(String, String)>>::new();
-    let needs_terms = configuration.needs("applied_mandatory_terms");
+    let needs_names = configuration.needs("character_names");
+    let mut names = HashMap::new();
+    let needs_terms = needs_names || configuration.needs("applied_mandatory_terms");
     let needs_dialogues = configuration.needs("saved_dialogue");
     let mut dialogues = HashMap::new();
     if (needs_terms || needs_dialogues) && !ids.is_empty() {
@@ -494,7 +524,7 @@ pub(crate) fn check_current_with_preview(
             include_surrounding_segments: false,
             surrounding_before: 0,
             surrounding_after: 0,
-            include_characters: false,
+            include_characters: needs_names,
             include_relations: false,
             include_glossary: needs_terms,
             include_unconfirmed_context: false,
@@ -527,6 +557,19 @@ pub(crate) fn check_current_with_preview(
                 }
             }
         }
+        if needs_names {
+            let index = super::names::NameIndex::from_characters(&preview.involved_characters);
+            for segment in &preview.selected_segments {
+                let hits = terms
+                    .get(&segment.segment_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                names.insert(
+                    segment.segment_id.clone(),
+                    index.matches(&segment.source_text, hits),
+                );
+            }
+        }
     }
     if data_version()? != initial_version {
         return Err(ApiError::conflict(
@@ -541,6 +584,7 @@ pub(crate) fn check_current_with_preview(
                 segment_id: id.clone(),
                 display_order_number: Some(*order),
                 mandatory_terms: terms.remove(id).unwrap_or_default(),
+                names: names.remove(id).unwrap_or_default(),
                 dialogue: needs_dialogues.then(|| dialogues.remove(id).unwrap_or_default()),
             };
             let mut row = engine::check_target(&target, text.as_deref(), &configuration);
@@ -571,6 +615,7 @@ mod tests {
             segment_id: "one".into(),
             display_order_number: Some(1),
             mandatory_terms: Vec::new(),
+            names: vec![],
             dialogue: None,
         };
         assert!(

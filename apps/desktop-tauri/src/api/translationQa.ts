@@ -14,6 +14,7 @@ export type CoreQaFinding = {
   characters: string | null;
   sourceTerm: string | null;
   targetTerm: string | null;
+  glossaryTarget?: string;
 };
 export type CoreQaSegment = {
   segmentId: string;
@@ -142,8 +143,10 @@ export function isTranslationQaReport(value: unknown): value is CoreQaReport {
     const kanjiFindingRules = new Set<string | undefined>();
     const dialogueFindingRules = new Set<string>();
     const missingTermsByRule = new Map<string, Set<string>>();
+    const namesByRule = new Map<string, Set<string>>();
     for (const finding of row.findings) {
       if (!record(finding)) return false;
+      if (finding.code !== "character_glossary_conflict" && finding.glossaryTarget !== undefined) return false;
       let checkedRule: CoreQaRuleResult | undefined;
       if (config !== undefined) {
         if (!text(finding.code) || !text(finding.ruleId) || !Array.isArray(row.ruleResults)) return false;
@@ -163,6 +166,18 @@ export function isTranslationQaReport(value: unknown): value is CoreQaReport {
           missingTermsByRule.set(checkedRule.ruleId, terms);
         }
         missingTerms++;
+      } else if (finding.code === "character_glossary_conflict" || finding.code === "missing_character_name") {
+        if (checkedRule?.checker !== "character_names" || finding.characters !== null ||
+            !text(finding.sourceTerm) || !text(finding.targetTerm)) return false;
+        if (finding.code === "character_glossary_conflict" &&
+            (!text(finding.glossaryTarget) || finding.glossaryTarget === finding.targetTerm)) return false;
+        const names = namesByRule.get(checkedRule.ruleId) ?? new Set<string>();
+        const key = JSON.stringify([finding.sourceTerm, finding.targetTerm, finding.glossaryTarget]);
+        if (names.has(key) || names.size >= checkedRule.checkedItems) return false;
+        names.add(key);
+        namesByRule.set(checkedRule.ruleId, names);
+      } else if (checkedRule?.checker === "character_names") {
+        return false;
       } else if (finding.code === "unbalanced_dialogue_quotes") {
         if (checkedRule?.checker !== "dialogue_quotes" || dialogueFindingRules.has(checkedRule.ruleId) ||
             finding.characters !== null || finding.sourceTerm !== null || finding.targetTerm !== null) return false;

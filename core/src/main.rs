@@ -15,6 +15,8 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod backup;
+mod folder_creation;
 mod layers;
 mod projects;
 mod storage;
@@ -1214,7 +1216,7 @@ fn route_request(request: &HttpRequest, state: &ServerState) -> String {
         );
     };
 
-    let _active_write_permit = if is_write_request(method, path) {
+    let active_write_permit = if is_write_request(method, path) {
         match acquire_write_permit(state, path) {
             Some(permit) => Some(permit),
             None => {
@@ -1240,8 +1242,46 @@ fn route_request(request: &HttpRequest, state: &ServerState) -> String {
         (_, "/api/dev/last-project/clear") => {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
         }
+        ("POST", "/api/projects/backups/create") => {
+            backup::handle_create(&request.body, || drop(active_write_permit))
+        }
+        ("POST", "/api/projects/backups/list") => backup::handle_list(&request.body),
+        ("POST", "/api/projects/backups/automatic/status") => {
+            backup::automatic::status(&request.body)
+        }
+        ("POST", "/api/projects/backups/automatic/configure") => {
+            backup::automatic::configure(&request.body)
+        }
+        ("POST", "/api/projects/backups/automatic/check") => {
+            backup::automatic::check(&request.body, state)
+        }
+        ("POST", "/api/projects/backups/verify") => backup::handle_verify(&request.body),
+        ("POST", "/api/projects/backups/inspect-folder") => {
+            backup::restore::inspect_folder(&request.body)
+        }
+        ("POST", "/api/projects/backups/restore") => backup::restore::handle_restore(&request.body),
+        (
+            _,
+            "/api/projects/backups/create"
+            | "/api/projects/backups/automatic/status"
+            | "/api/projects/backups/automatic/configure"
+            | "/api/projects/backups/automatic/check"
+            | "/api/projects/backups/list"
+            | "/api/projects/backups/verify"
+            | "/api/projects/backups/inspect-folder"
+            | "/api/projects/backups/restore",
+        ) => json_response(405, r#"{"error":"method_not_allowed"}"#),
         ("POST", "/api/projects/dashboard/summary") => handle_dashboard_summary(&request.body),
         (_, "/api/projects/dashboard/summary") => {
+            json_response(405, r#"{"error":"method_not_allowed"}"#)
+        }
+        ("POST", "/api/projects/translations/history") => {
+            handle_translation_history(&request.body, false)
+        }
+        ("POST", "/api/projects/translations/restore") => {
+            handle_translation_history(&request.body, true)
+        }
+        (_, "/api/projects/translations/history" | "/api/projects/translations/restore") => {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
         }
         ("POST", "/api/projects/translations/update") => handle_translation_update(&request.body),
@@ -1311,6 +1351,10 @@ fn route_request(request: &HttpRequest, state: &ServerState) -> String {
             handle_translation_run_plan_preview(&request.body)
         }
         (_, "/api/projects/translation/run-plan/preview") => {
+            json_response(405, r#"{"error":"method_not_allowed"}"#)
+        }
+        ("POST", "/api/projects/translation/run/recovery") => handle_run_recovery(&request.body),
+        (_, "/api/projects/translation/run/recovery") => {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
         }
         ("POST", "/api/projects/translation/run/execute") => {
@@ -1403,6 +1447,10 @@ fn route_request(request: &HttpRequest, state: &ServerState) -> String {
         (_, "/api/projects/segments/reorder") => {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
         }
+        ("POST", "/api/projects/segments/save") => handle_segment_save(&request.body),
+        (_, "/api/projects/segments/save") => {
+            json_response(405, r#"{"error":"method_not_allowed"}"#)
+        }
         ("POST", "/api/projects/segments/update") => handle_segment_update(&request.body),
         (_, "/api/projects/segments/update") => {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
@@ -1446,6 +1494,10 @@ fn route_request(request: &HttpRequest, state: &ServerState) -> String {
         ("POST", "/api/projects/open") => handle_open_project(&request.body),
         (_, "/api/projects/open") => json_response(405, r#"{"error":"method_not_allowed"}"#),
         ("POST", "/api/projects") => handle_create_project(&request.body),
+        ("POST", "/api/projects/create-in-folder") => folder_creation::handle(&request.body),
+        (_, "/api/projects/create-in-folder") => {
+            json_response(405, r#"{"error":"method_not_allowed"}"#)
+        }
         (_, "/api/projects") => json_response(405, r#"{"error":"method_not_allowed"}"#),
         _ => json_response(404, r#"{"error":"not_found"}"#),
     };
@@ -1499,7 +1551,11 @@ fn is_write_request(method: &str, path: &str) -> bool {
             | "/api/dev/last-project/clear"
             | "/api/desktop/shutdown"
             | "/api/projects"
+            | "/api/projects/create-in-folder"
             | "/api/projects/open"
+            | "/api/projects/backups/create"
+            | "/api/projects/backups/automatic/configure"
+            | "/api/projects/backups/restore"
             | "/api/projects/characters/create"
             | "/api/projects/characters/update"
             | "/api/projects/characters/delete"
@@ -1513,10 +1569,12 @@ fn is_write_request(method: &str, path: &str) -> bool {
             | "/api/projects/work-contexts/update"
             | "/api/projects/work-contexts/delete"
             | "/api/projects/segments/update"
+            | "/api/projects/segments/save"
             | "/api/projects/segments/source-correction/update"
             | "/api/projects/segments/source-correction/clear"
             | "/api/projects/segments/reorder"
             | "/api/projects/translations/update"
+            | "/api/projects/translations/restore"
             | "/api/projects/translation/run/execute"
             | "/api/projects/import/txt"
             | "/api/projects/import/markdown"
@@ -1742,6 +1800,73 @@ fn handle_segment_list(body: &[u8]) -> String {
     }
 }
 
+fn handle_segment_save(body: &[u8]) -> String {
+    use layers::segments::{save_segment, SegmentEdit};
+    let result = (|| {
+        let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+            ApiError::bad_request("invalid_json", "request body must be valid JSON")
+        })?;
+        let invalid = || ApiError::bad_request("validation_error", "invalid segment edit");
+        let fields = value.as_object().ok_or_else(invalid)?;
+        if fields.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "projectPath"
+                    | "segmentId"
+                    | "expectedRevision"
+                    | "expectedInputRevision"
+                    | "segmentType"
+                    | "speakerId"
+                    | "listenerId"
+                    | "mappingStatus"
+                    | "correctedSourceText"
+                    | "translatedText"
+                    | "translationStatus"
+            )
+        }) {
+            return Err(invalid());
+        }
+        let request = parse_segment_fields(fields)?;
+        let correction = match fields.get("correctedSourceText") {
+            None => None,
+            Some(serde_json::Value::Null) => Some(None),
+            Some(_) => Some(Some(required_source_correction_text_field(
+                fields,
+                "correctedSourceText",
+            )?)),
+        };
+        let translation = match (
+            fields.contains_key("translatedText"),
+            fields.contains_key("translationStatus"),
+        ) {
+            (true, true) => {
+                let r = parse_translation_fields(fields)?;
+                if r.translation_status.is_none() {
+                    return Err(invalid());
+                }
+                Some(r)
+            }
+            (false, false) => None,
+            _ => return Err(invalid()),
+        };
+        let edit = SegmentEdit {
+            expected_input: Some(
+                revision_field(fields, "expectedInputRevision", 0)?.ok_or_else(invalid)?,
+            ),
+            expected_translation: Some(
+                revision_field(fields, "expectedRevision", 0)?.ok_or_else(invalid)?,
+            ),
+            correction,
+            translation,
+        };
+        save_segment(request, edit)
+    })();
+    match result {
+        Ok(segment) => json_response(200, &segment_response_body(segment)),
+        Err(error) => json_response(error.status_code, &error.body()),
+    }
+}
+
 fn handle_segment_update(body: &[u8]) -> String {
     match parse_segment_update_request(body).and_then(update_segment) {
         Ok(segment) => json_response(200, &segment_response_body(segment)),
@@ -1781,8 +1906,79 @@ fn handle_translation_list(body: &[u8]) -> String {
     }
 }
 
+fn revision_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    min: i64,
+) -> Result<Option<i64>, ApiError> {
+    object
+        .get(field)
+        .map(|v| {
+            v.as_i64()
+                .filter(|n| (min..=9_007_199_254_740_991).contains(n))
+                .ok_or_else(|| {
+                    ApiError::bad_request("validation_error", "invalid translation revision")
+                })
+        })
+        .transpose()
+}
+
+fn handle_translation_history(body: &[u8], restore: bool) -> String {
+    use layers::translation::history;
+    let result = (|| -> Result<String, ApiError> {
+        let value: serde_json::Value = serde_json::from_slice(body).map_err(|_| {
+            ApiError::bad_request("invalid_json", "request body must be valid JSON")
+        })?;
+        let object = value.as_object().ok_or_else(|| {
+            ApiError::bad_request("validation_error", "request body must be a JSON object")
+        })?;
+        reject_translation_provider_fields(object)?;
+        let path = required_field(json_string_field(object, "projectPath")?, "projectPath")?;
+        let segment = required_field(json_string_field(object, "segmentId")?, "segmentId")?;
+        if restore {
+            let id = revision_field(object, "historyId", 1)?.ok_or_else(|| {
+                ApiError::bad_request("validation_error", "historyId is required")
+            })?;
+            let expected = revision_field(object, "expectedRevision", 0)?.ok_or_else(|| {
+                ApiError::bad_request("validation_error", "expectedRevision is required")
+            })?;
+            let row = history::save_checked(
+                history::Change::Restore {
+                    path,
+                    segment,
+                    id,
+                    expected,
+                },
+                revision_field(object, "expectedInputRevision", 0)?,
+                None,
+            )?;
+            Ok(translation_response_body(row))
+        } else {
+            let page = history::list(path, segment, revision_field(object, "beforeId", 1)?)?;
+            Ok(serde_json::to_string(&page).expect("translation history should serialize"))
+        }
+    })();
+    match result {
+        Ok(body) => json_response(200, &body),
+        Err(error) => json_response(error.status_code, &error.body()),
+    }
+}
+
 fn handle_translation_update(body: &[u8]) -> String {
-    match parse_translation_update_request(body).and_then(update_translation) {
+    use layers::translation::history;
+    match parse_checked_translation(body).and_then(|(request, expected, resolve)| {
+        if let Some(run) = resolve {
+            return history::save_checked(
+                history::Change::ConfirmPreview(request, run),
+                expected,
+                None,
+            );
+        }
+        if expected.is_none() {
+            return update_translation(request);
+        }
+        history::save_checked(history::Change::Edit(request), expected, None)
+    }) {
         Ok(translation) => json_response(200, &translation_response_body(translation)),
         Err(error) => json_response(error.status_code, &error.body()),
     }
@@ -1957,10 +2153,43 @@ fn handle_provider_translation_preview_guarded(body: &[u8], state: &ServerState)
     handle_provider_translation_preview(body)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewVersions {
+    inputs: std::collections::BTreeMap<String, i64>,
+    translations: std::collections::BTreeMap<String, i64>,
+}
+
+fn preview_versions(body: &[u8], ids: &[String]) -> Result<Option<PreviewVersions>, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        versions: Option<PreviewVersions>,
+    }
+    let invalid = || ApiError::bad_request("validation_error", "invalid preview versions");
+    let request: Envelope = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if let Some(v) = &request.versions {
+        if v.inputs.len() != ids.len()
+            || !v.inputs.keys().eq(v.translations.keys())
+            || !ids.iter().all(|id| v.inputs.contains_key(id))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(request.versions)
+}
+
 fn handle_provider_translation_preview(body: &[u8]) -> String {
-    match parse_provider_translation_preview_request(body)
-        .and_then(run_provider_translation_preview)
-    {
+    match parse_provider_translation_preview_request(body).and_then(|r| {
+        let Some(v) = preview_versions(body, &r.segment_ids)? else {
+            return run_provider_translation_preview(r);
+        };
+        let path = r.project_path.clone();
+        let ids = r.segment_ids.clone();
+        let verify =
+            || layers::translation::progress::verify(&path, &ids, &v.inputs, &v.translations);
+        verify()?;
+        layers::translation::run_provider_translation_preview_checked(r, verify)
+    }) {
         Ok(response) => json_response(200, &provider_translation_preview_response_body(response)),
         Err(error) => json_response(error.status_code, &error.body()),
     }
@@ -1975,9 +2204,17 @@ fn handle_provider_translation_preview_batch_guarded(body: &[u8], state: &Server
 }
 
 fn handle_provider_translation_preview_batch(body: &[u8]) -> String {
-    match parse_provider_translation_preview_batch_request(body)
-        .and_then(run_provider_translation_preview_batch)
-    {
+    match parse_provider_translation_preview_batch_request(body).and_then(|r| {
+        let Some(v) = preview_versions(body, &r.segment_ids)? else {
+            return run_provider_translation_preview_batch(r);
+        };
+        let path = r.project_path.clone();
+        let ids = r.segment_ids.clone();
+        let verify =
+            || layers::translation::progress::verify(&path, &ids, &v.inputs, &v.translations);
+        verify()?;
+        layers::translation::run_provider_translation_preview_batch_checked(r, verify)
+    }) {
         Ok(response) => json_response(
             200,
             &provider_translation_preview_batch_response_body(response),
@@ -2064,6 +2301,24 @@ fn parse_qa_rules(
 fn handle_translation_run_plan_preview(body: &[u8]) -> String {
     match parse_translation_run_plan_preview_request(body).and_then(preview_translation_run_plan) {
         Ok(response) => json_response(200, &translation_run_plan_preview_response_body(response)),
+        Err(error) => json_response(error.status_code, &error.body()),
+    }
+}
+
+fn handle_run_recovery(body: &[u8]) -> String {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct RecoveryRequest {
+        project_path: String,
+    }
+    let result = serde_json::from_slice::<RecoveryRequest>(body)
+        .map_err(|_| ApiError::bad_request("validation_error", "projectPath is required"))
+        .and_then(|r| layers::translation::progress::read(&r.project_path));
+    match result {
+        Ok(data) => json_response(
+            200,
+            &serde_json::to_string(&data).expect("serialize run recovery"),
+        ),
         Err(error) => json_response(error.status_code, &error.body()),
     }
 }
@@ -2567,7 +2822,12 @@ fn parse_segment_update_request(body: &[u8]) -> Result<SegmentUpdateRequest, Api
         ApiError::bad_request("validation_error", "request body must be a JSON object")
     })?;
     reject_segment_source_correction_fields(object)?;
+    parse_segment_fields(object)
+}
 
+fn parse_segment_fields(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<SegmentUpdateRequest, ApiError> {
     let project_path = required_field(json_string_field(object, "projectPath")?, "projectPath")?;
     let segment_id = required_field(json_string_field(object, "segmentId")?, "segmentId")?;
     let segment_type = optional_validated_segment_type(json_string_field(object, "segmentType")?)?;
@@ -2709,20 +2969,47 @@ fn parse_translation_list_request(body: &[u8]) -> Result<TranslationListRequest,
     })
 }
 
-fn parse_translation_update_request(body: &[u8]) -> Result<TranslationUpdateRequest, ApiError> {
+fn parse_checked_translation(
+    body: &[u8],
+) -> Result<(TranslationUpdateRequest, Option<i64>, Option<String>), ApiError> {
     let payload: serde_json::Value = serde_json::from_slice(body)
         .map_err(|_| ApiError::bad_request("invalid_json", "request body must be valid JSON"))?;
     let object = payload.as_object().ok_or_else(|| {
         ApiError::bad_request("validation_error", "request body must be a JSON object")
     })?;
     reject_translation_provider_fields(object)?;
+    let request = parse_translation_fields(object)?;
+    let expected = revision_field(object, "expectedInputRevision", 0)?;
+    let resolve = if let Some(value) = object.get("resolveUnknownRunId") {
+        let invalid =
+            || ApiError::bad_request("validation_error", "invalid single preview confirmation");
+        let run = value.as_str().ok_or_else(invalid)?;
+        if run.len() != 32
+            || !run.bytes().all(|c| c.is_ascii_hexdigit())
+            || expected.is_none()
+            || request.expected_revision.is_none()
+            || request.translation_status.as_deref() != Some("machine_translated")
+            || !matches!(request.translated_text, Some(Some(_)))
+        {
+            return Err(invalid());
+        }
+        Some(run.to_owned())
+    } else {
+        None
+    };
+    Ok((request, expected, resolve))
+}
 
+fn parse_translation_fields(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Result<TranslationUpdateRequest, ApiError> {
     let project_path = required_field(json_string_field(object, "projectPath")?, "projectPath")?;
     let segment_id = required_field(json_string_field(object, "segmentId")?, "segmentId")?;
     let translated_text = optional_nullable_json_string_field(object, "translatedText")?;
     let translation_status = optional_translation_status_field(object, "translationStatus")?;
 
     Ok(TranslationUpdateRequest {
+        expected_revision: revision_field(object, "expectedRevision", 0)?,
         project_path,
         segment_id,
         translated_text,
@@ -3740,6 +4027,14 @@ fn parse_translation_run_execute_request(
     }
 
     Ok(TranslationRunExecuteRequest {
+        progress: object
+            .get("progress")
+            .map(|v| {
+                serde_json::from_value(v.clone()).map_err(|_| {
+                    ApiError::bad_request("validation_error", "invalid translation progress")
+                })
+            })
+            .transpose()?,
         qa_rules: parse_qa_rules(object)?,
         qa_config: parse_qa_configuration(object)?,
         project_path,
@@ -5116,6 +5411,7 @@ fn json_response(status_code: u16, body: &str) -> String {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
         _ => "Internal Server Error",
     };
 

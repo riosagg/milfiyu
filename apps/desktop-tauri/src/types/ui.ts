@@ -143,6 +143,8 @@ export type SegmentRowView = {
   speakerId?: string | null;
   listenerId?: string | null;
   mappingStatus?: "raw_imported" | "auto_detected" | "ai_suggested" | "needs_review" | "confirmed" | "manual_fixed";
+  inputRevision?: number;
+  translationRevision?: number;
   translationStatus?: "untranslated" | "machine_translated" | "needs_review" | "reviewed" | "manual_fixed" | "error";
   previewTranslation?: string;
   previewTranslationStatus?: "unsaved" | "failed";

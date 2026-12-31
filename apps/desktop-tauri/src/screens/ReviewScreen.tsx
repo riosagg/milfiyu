@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
   isCoreNetworkError,
   listCharacters,
   listSegments,
   listTranslations,
+  restoreTranslation,
+  translationHistory,
+  type TranslationHistoryEntry,
   updateTranslation,
   type CoreProjectDto,
   type CoreSegmentDto,
@@ -11,6 +14,7 @@ import {
   type CoreTranslationDto,
   type CoreTranslationStatus
 } from "../api/coreClient";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Panel } from "../components/Panel";
 import { ScreenHeader } from "../components/ScreenHeader";
 import { isFormatTag, normalizeFormatTag, visibleFormatTags, visibleSemanticTags } from "../components/SegmentTable";
@@ -20,7 +24,15 @@ import { coreSegmentToRow, formatSegmentSceneLabel } from "../lib/segmentRows";
 import { logDiagnostic, safeErrorDetails, safePathLabel, warnDiagnostic } from "../lib/safeDiagnostics";
 import type { CoreConnectionConfig, SegmentRow } from "../types/ui";
 
+export type ReviewScreenHandle = { requestLeave: (proceed: () => void) => void };
+type ReviewPrompt =
+  | { kind: "leave"; proceed: () => void }
+  | { kind: "delete"; proceed?: () => void }
+  | { kind: "restore"; id: number }
+  | { kind: "clear" };
+
 type ReviewScreenProps = {
+  ref?: Ref<ReviewScreenHandle>;
   coreConnection: CoreConnectionConfig;
   currentProject: CoreProjectDto | null;
 };
@@ -85,7 +97,16 @@ const defaultReviewFilters: ReviewFilters = {
   tag: REVIEW_FILTER_ALL
 };
 
-export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenProps) {
+export function ReviewScreen(props: ReviewScreenProps) {
+  // Pending actions and drafts belong to one project, even when row IDs overlap.
+  const project = props.currentProject;
+  const key = project && project.projectPath === props.coreConnection.projectPath.trim()
+    ? JSON.stringify([project.projectId, project.projectPath])
+    : "closed";
+  return <ReviewSession key={key} {...props} />;
+}
+
+function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProps) {
   const { language, t } = useI18n();
   const projectPath = coreConnection.projectPath.trim();
   const isProjectOpen = Boolean(currentProject && currentProject.projectPath === projectPath);
@@ -95,6 +116,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const [draftText, setDraftText] = useState("");
   const [draftStatus, setDraftStatus] = useState<CoreTranslationStatus>("untranslated");
+  const [prompt, setPrompt] = useState<ReviewPrompt | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isReviewPageLoading, setIsReviewPageLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -114,11 +136,18 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
   const reviewListRequestInFlightRef = useRef(false);
   const reviewPageRequestInFlightRef = useRef(false);
   const saveRequestInFlightRef = useRef(false);
+  useLayoutEffect(() => () => {
+    // A late save response must not navigate away from a different project.
+    saveRequestInFlightRef.current = false;
+  }, []);
 
   const selectedTranslation = useMemo(
     () => translations.find((translation) => translation.segmentId === selectedSegmentId) ?? null,
     [selectedSegmentId, translations]
   );
+  const textChanged = draftText !== (selectedTranslation?.translatedText ?? "");
+  const hasDraft = selectedTranslation !== null && (textChanged || draftStatus !== selectedTranslation.translationStatus);
+  const needsStatus = draftStatus === "untranslated" && draftText.length > 0;
 
   const reviewFilterOptions = useMemo(
     () => buildReviewFilterOptions(t, translations, characterNameById, reviewRowsBySegmentId),
@@ -396,28 +425,25 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
     }
   };
 
-  const updateValueFilter = (field: "chapter" | "scene" | "speaker" | "listener" | "tag" | "format", value: ReviewValueFilter) => {
-    if (saveRequestInFlightRef.current) return;
-    setReviewFilters((current) => ({
-      ...current,
-      [field]: value
-    }));
+  const requestLeave = (proceed: () => void) => {
+    if (saveRequestInFlightRef.current || prompt) return;
+    if (hasDraft) setPrompt({ kind: "leave", proceed });
+    else proceed();
   };
 
-  const updateStatusFilter = (value: ReviewStatusFilter) => {
-    if (saveRequestInFlightRef.current) return;
-    setReviewFilters((current) => ({
-      ...current,
-      status: value
-    }));
-  };
+  useImperativeHandle(ref, () => ({ requestLeave }));
 
-  const updateSearchFilter = (value: string) => {
+  const updateFilters = (patch: Partial<ReviewFilters>) => {
     if (saveRequestInFlightRef.current) return;
-    setReviewFilters((current) => ({
-      ...current,
-      search: value
-    }));
+    const next = { ...reviewFilters, ...patch };
+    const apply = () => setReviewFilters(next);
+    const hidesSelection = selectedTranslation &&
+      !reviewTranslationMatchesFilters(t, selectedTranslation, next, characterNameById, reviewRowsBySegmentId);
+    if (next.status !== reviewFilters.status || hidesSelection) {
+      requestLeave(apply);
+    } else {
+      apply();
+    }
   };
 
   useEffect(() => {
@@ -476,7 +502,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
   }, [reviewFilterOptions]);
 
   useEffect(() => {
-    if (saveRequestInFlightRef.current || !translations.length) {
+    if (saveRequestInFlightRef.current || hasDraft || !translations.length) {
       return;
     }
 
@@ -485,11 +511,11 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
     }
 
     applySelectedTranslation(filteredTranslations[0] ?? null);
-  }, [filteredTranslations, isSaving, selectedSegmentId, translations.length]);
+  }, [filteredTranslations, hasDraft, isSaving, selectedSegmentId, translations.length]);
 
   const handleSelectTranslation = (translation: CoreTranslationDto) => {
-    if (saveRequestInFlightRef.current) return;
-    applySelectedTranslation(translation);
+    if (isLoading || translation.segmentId === selectedSegmentId) return;
+    requestLeave(() => applySelectedTranslation(translation));
   };
 
   const loadReviewPage = async (nextOffset: number) => {
@@ -520,46 +546,21 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
     }
   };
 
-  const selectTranslationAtIndex = (index: number) => {
-    if (saveRequestInFlightRef.current || !filteredTranslations.length) {
-      return;
-    }
+  const handleKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (prompt || event.ctrlKey || event.altKey || event.metaKey || isFormControlTarget(event.target)) return;
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    if (selectedFilteredIndex === -1) return;
 
-    const boundedIndex = Math.max(0, Math.min(index, filteredTranslations.length - 1));
-    applySelectedTranslation(filteredTranslations[boundedIndex]);
-  };
+    const nextIndex = selectedFilteredIndex + (event.key === "ArrowDown" ? 1 : -1);
+    if (!filteredTranslations[nextIndex]) return;
+    event.preventDefault();
+    handleSelectTranslation(filteredTranslations[nextIndex]);
+  });
 
   useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.ctrlKey || event.altKey || event.metaKey) {
-        return;
-      }
-
-      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") {
-        return;
-      }
-
-      if (isFormControlTarget(event.target)) {
-        return;
-      }
-
-      if (!filteredTranslations.length || selectedFilteredIndex === -1) {
-        return;
-      }
-
-      const nextIndex = event.key === "ArrowDown" ? selectedFilteredIndex + 1 : selectedFilteredIndex - 1;
-
-      if (nextIndex < 0 || nextIndex >= filteredTranslations.length) {
-        return;
-      }
-
-      event.preventDefault();
-      selectTranslationAtIndex(nextIndex);
-    };
-
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [filteredTranslations, selectedFilteredIndex]);
+  }, []);
 
   const handleClearDraft = () => {
     if (saveRequestInFlightRef.current) return;
@@ -568,7 +569,9 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
     setMessage({ kind: "idle", text: "訳文をクリアするには、この状態で変更を保存してください" });
   };
 
-  const handleSave = async (statusOverride?: CoreTranslationStatus) => {
+  const handleSave = async (
+    statusOverride?: CoreTranslationStatus, proceed?: () => void, deletionConfirmed = false, historyId?: number
+  ) => {
     if (saveRequestInFlightRef.current || reviewListRequestInFlightRef.current) return;
     if (!isProjectOpen) {
       setMessage({ kind: "error", text: "Dashboardでプロジェクトを作成または開いてください" });
@@ -583,11 +586,23 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
     const trimmedText = draftText.trim();
     const nextStatus = statusOverride ?? draftStatus;
 
-    if (textRequiredStatuses.includes(nextStatus) && !trimmedText) {
+    if (historyId && hasDraft) return;
+    if (!historyId && !statusOverride && needsStatus) {
+      setMessage({ kind: "warning", text: t("review.message.chooseStatus") });
+      document.getElementById("review-translation-status")?.focus();
+      return;
+    }
+
+    if (!historyId && textRequiredStatuses.includes(nextStatus) && !trimmedText) {
       setMessage({
         kind: "error",
         text: t("review.message.textRequired", { status: translationStatusLabel(t, nextStatus) })
       });
+      return;
+    }
+
+    if (!historyId && !deletionConfirmed && selectedTranslation.translatedText && !trimmedText) {
+      setPrompt({ kind: "delete", proceed });
       return;
     }
 
@@ -596,19 +611,30 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
     setMessage({ kind: "idle", text: "翻訳レビュー行を保存中..." });
 
     try {
-      const response = await updateTranslation(coreConnection, {
+      const row = {
         projectPath,
         segmentId: selectedTranslation.segmentId,
-        translatedText: nextStatus === "untranslated" ? null : draftText,
-        translationStatus: nextStatus
-      });
+        expectedInputRevision: selectedTranslation.inputRevision ?? 0,
+        expectedRevision: selectedTranslation.translationRevision ?? 0
+      };
+      const response = historyId
+        ? await restoreTranslation(coreConnection, { ...row, historyId })
+        : await updateTranslation(coreConnection, {
+            ...row,
+            translatedText: nextStatus === "untranslated" ? null : draftText,
+            translationStatus: nextStatus
+          });
+      if (!saveRequestInFlightRef.current) return;
 
       setTranslations((current) =>
         current.map((translation) =>
           translation.segmentId === response.translation.segmentId ? response.translation : translation
         )
       );
-      if (advanceAfterSave && selectedFilteredIndex !== -1 && selectedFilteredIndex < filteredTranslations.length - 1) {
+      if (historyId) {
+        applySelectedTranslation(response.translation);
+        setMessage({ kind: "success", text: t("review.history.restored") });
+      } else if (!proceed && advanceAfterSave && selectedFilteredIndex !== -1 && selectedFilteredIndex < filteredTranslations.length - 1) {
         applySelectedTranslation(filteredTranslations[selectedFilteredIndex + 1]);
         setMessage({
           kind: "success",
@@ -619,14 +645,18 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         setMessage({ kind: "success", text: statusOverride === "reviewed" ? "確認済みにしました" : "変更を保存しました" });
       }
     } catch (error) {
-      const text = isCoreNetworkError(error)
-        ? saveResultUnknownMessage(language)
+      const text = error instanceof Error && "code" in error && (error.code === "translation_conflict" || error.code === "segment_conflict")
+        ? t("review.history.conflict")
+        : isCoreNetworkError(error) ? saveResultUnknownMessage(language)
+        : historyId ? t("review.history.restoreError")
         : error instanceof Error ? error.message : "翻訳レビュー行の保存に失敗しました";
       setMessage({ kind: isCoreNetworkError(error) ? "warning" : "error", text });
+      return;
     } finally {
       saveRequestInFlightRef.current = false;
       setIsSaving(false);
     }
+    proceed?.();
   };
 
   const hasProjectPath = isProjectOpen;
@@ -641,7 +671,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         actions={
           <button
             type="button"
-            onClick={() => void loadTranslationRows(selectedSegmentId, "再読み込みしました", reviewOffset, "manual-reload")}
+            onClick={() => requestLeave(() => void loadTranslationRows(selectedSegmentId, "再読み込みしました", reviewOffset, "manual-reload"))}
             disabled={!hasProjectPath || isLoading || isSaving}
           >
             {isLoading ? t("review.action.loading") : t("review.action.reload")}
@@ -653,7 +683,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         <span className={`connection-pill ${messageClass}`}>
           {message.kind === "error" ? t("review.state.error") : message.kind === "warning" ? t("review.state.warning") : message.kind === "success" ? t("review.state.loaded") : t("review.state.notLoaded")}
         </span>
-        <span className="small">{displayedMessage}</span>
+        <span className="small" role="status">{displayedMessage}</span>
         <span className="small">{t("review.projectPath")}: {isProjectOpen ? safePathLabel(projectPath) : t("review.unset")}</span>
         <span className="small">{t("review.savedContent")}: {t("review.savedContentCurrent")}</span>
       </div>
@@ -675,7 +705,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
       <div className="filter-bar review-filter-bar">
         <label>
           {t("review.filters.chapter")}
-          <select disabled={isSaving} value={reviewFilters.chapter} onChange={(event) => updateValueFilter("chapter", event.target.value as ReviewValueFilter)}>
+          <select disabled={isSaving} value={reviewFilters.chapter} onChange={(event) => updateFilters({ chapter: event.target.value as ReviewValueFilter })}>
             {reviewFilterOptions.chapter.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -685,7 +715,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         </label>
         <label>
           {t("review.filters.scene")}
-          <select disabled={isSaving} value={reviewFilters.scene} onChange={(event) => updateValueFilter("scene", event.target.value as ReviewValueFilter)}>
+          <select disabled={isSaving} value={reviewFilters.scene} onChange={(event) => updateFilters({ scene: event.target.value as ReviewValueFilter })}>
             {reviewFilterOptions.scene.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -695,7 +725,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         </label>
         <label>
           {t("review.filters.status")}
-          <select disabled={isSaving} value={reviewFilters.status} onChange={(event) => updateStatusFilter(event.target.value as ReviewStatusFilter)}>
+          <select disabled={isSaving} value={reviewFilters.status} onChange={(event) => updateFilters({ status: event.target.value as ReviewStatusFilter })}>
             <option value="all">{t("segments.filter.all")}</option>
             {translationStatuses.map((status) => (
               <option key={status} value={status}>
@@ -706,7 +736,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         </label>
         <label>
           {t("review.filters.tag")}
-          <select disabled={isSaving} value={reviewFilters.tag} onChange={(event) => updateValueFilter("tag", event.target.value as ReviewValueFilter)}>
+          <select disabled={isSaving} value={reviewFilters.tag} onChange={(event) => updateFilters({ tag: event.target.value as ReviewValueFilter })}>
             {reviewFilterOptions.tag.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -716,7 +746,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         </label>
         <label>
           {t("review.filters.format")}
-          <select disabled={isSaving} value={reviewFilters.format} onChange={(event) => updateValueFilter("format", event.target.value as ReviewValueFilter)}>
+          <select disabled={isSaving} value={reviewFilters.format} onChange={(event) => updateFilters({ format: event.target.value as ReviewValueFilter })}>
             {reviewFilterOptions.format.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -726,7 +756,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         </label>
         <label>
           {t("review.filters.speaker")}
-          <select disabled={isSaving} value={reviewFilters.speaker} onChange={(event) => updateValueFilter("speaker", event.target.value as ReviewValueFilter)}>
+          <select disabled={isSaving} value={reviewFilters.speaker} onChange={(event) => updateFilters({ speaker: event.target.value as ReviewValueFilter })}>
             {reviewFilterOptions.speaker.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -736,7 +766,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
         </label>
         <label>
           {t("review.filters.listener")}
-          <select disabled={isSaving} value={reviewFilters.listener} onChange={(event) => updateValueFilter("listener", event.target.value as ReviewValueFilter)}>
+          <select disabled={isSaving} value={reviewFilters.listener} onChange={(event) => updateFilters({ listener: event.target.value as ReviewValueFilter })}>
             {reviewFilterOptions.listener.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -748,7 +778,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
           {t("review.filters.search")}
           <input
             className="input"
-            onChange={(event) => updateSearchFilter(event.target.value)}
+            onChange={(event) => updateFilters({ search: event.target.value })}
             disabled={isSaving}
             placeholder={t("review.filters.search")}
             type="search"
@@ -765,7 +795,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
           <button
             className="pagination-button"
             disabled={!canGoPreviousReviewPage}
-            onClick={() => void loadReviewPage(reviewOffset - reviewLimit)}
+            onClick={() => requestLeave(() => void loadReviewPage(reviewOffset - reviewLimit))}
             type="button"
           >
             {t("shared.pagination.previous")}
@@ -773,7 +803,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
           <button
             className="pagination-button"
             disabled={!canGoNextReviewPage}
-            onClick={() => void loadReviewPage(reviewOffset + reviewLimit)}
+            onClick={() => requestLeave(() => void loadReviewPage(reviewOffset + reviewLimit))}
             type="button"
           >
             {t("shared.pagination.next")}
@@ -796,7 +826,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
                   key={translation.segmentId}
                   type="button"
                   onClick={() => handleSelectTranslation(translation)}
-                  disabled={isSaving}
+                  disabled={isSaving || isLoading}
                 >
                   <span className="list-item-title">
                     <span>#{reviewDisplayNumber(translation, reviewOffset, index)}</span>
@@ -842,7 +872,7 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
                 </label>
                 <textarea
                   id="review-translated-text"
-                  disabled={isSaving}
+                  disabled={isSaving || isLoading}
                   className="textarea review-translation-textarea"
                   value={draftText}
                   onChange={(event) => setDraftText(event.target.value)}
@@ -854,7 +884,8 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
                 </label>
                 <select
                   id="review-translation-status"
-                  disabled={isSaving}
+                  aria-describedby="review-status-help"
+                  disabled={isSaving || isLoading}
                   className="select"
                   value={draftStatus}
                   onChange={(event) => setDraftStatus(event.target.value as CoreTranslationStatus)}
@@ -866,6 +897,15 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
                   ))}
                 </select>
               </div>
+
+              <TranslationHistory
+                key={JSON.stringify([selectedTranslation.segmentId, selectedTranslation.translationRevision])}
+                config={coreConnection}
+                current={selectedTranslation}
+                hasDraft={hasDraft}
+                busy={isLoading || isSaving}
+                onRestore={(id) => setPrompt({ kind: "restore", id })}
+              />
 
               <details className="review-details">
                 <summary>{t("review.details")}</summary>
@@ -889,8 +929,8 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
                 </div>
               </details>
 
-              <div className="human-note-copy">
-                {t("review.requiredHelp")}
+              <div className="human-note-copy" id="review-status-help">
+                {needsStatus ? t("review.message.chooseStatus") : t("review.requiredHelp")}
               </div>
 
               <div className="lower-toolbar toolbar">
@@ -900,7 +940,11 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
                 <button type="button" onClick={() => void handleSave("reviewed")} disabled={isSaving || isLoading}>
                   {t("review.action.markReviewed")}
                 </button>
-                <button type="button" onClick={handleClearDraft} disabled={isSaving}>
+                <button
+                  type="button"
+                  onClick={() => textChanged && draftText ? setPrompt({ kind: "clear" }) : handleClearDraft()}
+                  disabled={isSaving || isLoading}
+                >
                   {t("review.action.clearTranslation")}
                 </button>
                 <span className="muted small">
@@ -913,7 +957,114 @@ export function ReviewScreen({ coreConnection, currentProject }: ReviewScreenPro
           )}
         </Panel>
       </div>
+      {prompt && (
+        <ConfirmDialog
+          key={prompt.kind}
+          open
+          title={t(`review.${prompt.kind}.title`)}
+          body={t(`review.${prompt.kind}.body`)}
+          cancelLabel={t("deleteConfirm.cancel")}
+          confirmLabel={t(`review.${prompt.kind}.confirm`)}
+          onCancel={() => setPrompt(null)}
+          onConfirm={() => {
+            setPrompt(null);
+            if (prompt.kind === "restore") {
+              void handleSave(undefined, undefined, false, prompt.id);
+            } else if (prompt.kind === "clear") {
+              handleClearDraft();
+            } else if (prompt.kind === "delete") {
+              void handleSave(undefined, prompt.proceed, true);
+            } else {
+              applySelectedTranslation(selectedTranslation);
+              prompt.proceed();
+            }
+          }}
+          saveAction={prompt.kind === "leave" ? {
+            label: t("review.leave.save"),
+            onSave: () => {
+              setPrompt(null);
+              void handleSave(undefined, prompt.proceed);
+            }
+          } : undefined}
+        />
+      )}
     </>
+  );
+}
+
+function TranslationHistory({ config, current, hasDraft, busy, onRestore }: {
+  config: CoreConnectionConfig;
+  current: CoreTranslationDto;
+  hasDraft: boolean;
+  busy: boolean;
+  onRestore: (id: number) => void;
+}) {
+  const { t, language } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [entries, setEntries] = useState<TranslationHistoryEntry[]>([]);
+  const [more, setMore] = useState(false);
+  const [before, setBefore] = useState<number>();
+  const [state, setState] = useState<"loading" | "ready" | "error">("loading");
+  const [retry, setRetry] = useState(0);
+  const { projectPath, baseUrl, token } = config;
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    setState("loading");
+    void translationHistory({ baseUrl, token }, {
+      projectPath: projectPath.trim(), segmentId: current.segmentId, beforeId: before
+    }).then((page) => {
+      if (!active) return;
+      setEntries((old) => before ? [...old, ...page.entries] : page.entries);
+      setMore(page.hasMore);
+      setState("ready");
+    }).catch(() => { if (active) setState("error"); });
+    return () => { active = false; };
+  }, [open, before, retry, projectPath, baseUrl, token, current.segmentId]);
+
+  return (
+    <details className="review-details review-history" onToggle={(event) => {
+      setOpen(event.currentTarget.open);
+      if (!event.currentTarget.open) {
+        setEntries([]);
+        setBefore(undefined);
+        setState("loading");
+      }
+    }}>
+      <summary>{t("review.history.title")}</summary>
+      {open && <>
+        {hasDraft && <p className="small">{t("review.history.draft")}</p>}
+        {state === "ready" && !entries.length && <p className="muted small">{t("review.history.empty")}</p>}
+        <div className="review-history-list">
+          {entries.map((entry) => (
+            <article key={entry.id}>
+              <div className="toolbar">
+                <span className={`status-badge ${translationStatusClasses[entry.translationStatus]}`}>
+                  {translationStatusLabel(t, entry.translationStatus)}
+                </span>
+                <span className="muted small">
+                  {t("review.history.replaced")} {new Date(entry.replacedAtMs).toLocaleString(language)}
+                </span>
+                <button type="button" className="compact-secondary-button"
+                  disabled={busy || hasDraft || (entry.translatedText === current.translatedText &&
+                    entry.translationStatus === current.translationStatus)}
+                  onClick={() => onRestore(entry.id)}>{t("review.history.restore")}</button>
+              </div>
+              <p className="review-source-block">{entry.translatedText || t("review.history.blank")}</p>
+            </article>
+          ))}
+          {state === "loading" && <span role="status" className="small">{t("review.action.loading")}</span>}
+          {state === "error" && <div role="alert" className="small">
+            {t("review.history.loadError")} <button type="button" onClick={() => setRetry(retry + 1)}>
+              {t("review.action.reload")}
+            </button>
+          </div>}
+          {state === "ready" && more && <button type="button" onClick={() => setBefore(entries.at(-1)?.id)}>
+            {t("review.history.more")}
+          </button>}
+        </div>
+      </>}
+    </details>
   );
 }
 

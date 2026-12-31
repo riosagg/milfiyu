@@ -129,6 +129,14 @@ struct ProjectMetaFile {
 
 pub(crate) fn create_project(request: CreateProjectRequest) -> Result<ProjectRecord, ApiError> {
     let project_path = validated_project_path(&request.project_path)?;
+    initialize_project(request, project_path, false)
+}
+
+pub(crate) fn initialize_project(
+    request: CreateProjectRequest,
+    project_path: PathBuf,
+    exclusive: bool,
+) -> Result<ProjectRecord, ApiError> {
 
     let now = current_timestamp();
     let project = ProjectRecord {
@@ -143,7 +151,11 @@ pub(crate) fn create_project(request: CreateProjectRequest) -> Result<ProjectRec
     let meta_body = project_meta_body(&project)?;
     let meta_path = project_path.join("project.meta.json");
 
-    let _directory = crate::storage::ProjectDirectory::create(&project_path).map_err(|error| {
+    let _directory = (if exclusive {
+        crate::storage::ProjectDirectory::open(&project_path, false)
+    } else {
+        crate::storage::ProjectDirectory::create(&project_path)
+    }).map_err(|error| {
         match error.kind() {
             std::io::ErrorKind::InvalidData | std::io::ErrorKind::NotADirectory => {
                 ApiError::bad_request("invalid_project", "invalid project folder")
@@ -170,9 +182,14 @@ pub(crate) fn create_project(request: CreateProjectRequest) -> Result<ProjectRec
         ));
     }
 
+    let mut created = crate::folder_creation::CreatedDirs::default();
     for subdir in REQUIRED_PROJECT_DIRS {
-        fs::create_dir_all(project_path.join(subdir))
-            .map_err(|_| ApiError::internal("failed to create project subfolders"))?;
+        if exclusive {
+            created.create(&project_path.join(subdir))?;
+        } else {
+            fs::create_dir_all(project_path.join(subdir))
+                .map_err(|_| ApiError::internal("failed to create project subfolders"))?;
+        }
     }
 
     fs::File::create_new(&db_path).map_err(|err| match err.kind() {
@@ -194,6 +211,7 @@ pub(crate) fn create_project(request: CreateProjectRequest) -> Result<ProjectRec
         return Err(ApiError::internal("failed to write project.meta.json"));
     }
 
+    created.keep();
     Ok(project)
 }
 
@@ -211,19 +229,27 @@ pub(crate) fn open_project(request: OpenProjectRequest) -> Result<ProjectRecord,
     validate_project_structure(&project_path)?;
 
     let meta_bytes = read_project_meta(&meta_path)?;
-    let meta: ProjectMetaFile = serde_json::from_slice(&meta_bytes).map_err(|_| {
+    read_project_record(request.project_path, &meta_bytes)
+}
+
+// Backup generations contain only the two data files and a manifest.
+pub(crate) fn read_project_record(
+    path: String,
+    meta_bytes: &[u8],
+) -> Result<ProjectRecord, ApiError> {
+    let meta: ProjectMetaFile = serde_json::from_slice(meta_bytes).map_err(|_| {
         ApiError::bad_request(
             "invalid_project_meta",
             "project.meta.json must be valid JSON",
         )
     })?;
 
-    validate_project_db(&project_path.join("project.db"))?;
+    validate_project_db(&PathBuf::from(&path).join("project.db"))?;
 
     Ok(ProjectRecord {
         project_id: required_meta_field(meta.project_id, "projectId")?,
         display_name: required_meta_field(meta.display_name, "displayName")?,
-        project_path: request.project_path,
+        project_path: path,
         source_language: required_meta_field(meta.source_language, "sourceLanguage")?,
         target_language: required_meta_field(meta.target_language, "targetLanguage")?,
         created_at: required_meta_field(meta.created_at, "createdAt")?,

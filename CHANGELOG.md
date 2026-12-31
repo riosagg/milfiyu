@@ -2,6 +2,14 @@
 
 [日本語](CHANGELOG.ja.md) · [Getting started](README.md)
 
+## 0.2.0 · Windows x64 preview candidate
+
+- Create and open projects with a folder picker. Recent projects show their language pairs.
+- If a row is still marked Untranslated, Review keeps your draft and asks you to choose a status before saving. You can restore a previous translation from history. Stale edits are checked before saving.
+- Inspect interrupted translation runs and retry failed rows without repeating completed work. Check uncertain sends before trying again.
+- Verify project backups and restore to a separate folder. Automatic backups are optional for each project.
+- Before upgrading, close MILFIYU and copy the entire project folder. Open the copy in 0.2.0 and keep the original for 0.1.0. Keep source files and exports separately.
+
 ## 0.1.0 · Windows x64 public preview candidate
 
 This is the first planned public preview. Check Releases on the official GitHub repository for availability.

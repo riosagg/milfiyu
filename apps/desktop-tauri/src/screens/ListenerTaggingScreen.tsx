@@ -68,6 +68,8 @@ export function ListenerTaggingScreen({
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState("セグメント / キャラクターは未読込");
+  // Keep the read versions with the assignment even when its page is unloaded.
+  const assignmentVersions = useRef(new Map<string, { expectedRevision: number; expectedInputRevision: number }>());
   const [pendingListeners, setPendingListeners] = useState<PendingAssignmentMap>({});
   const [segmentTotal, setSegmentTotal] = useState(0);
   const [projectTotal, setProjectTotal] = useState(0);
@@ -193,6 +195,7 @@ export function ListenerTaggingScreen({
     setCharacters([]);
     setWorkContexts([]);
     setSelectedSegmentId(undefined);
+    assignmentVersions.current.clear();
     setPendingListeners({});
     setSegmentTotal(0);
     setProjectTotal(0);
@@ -394,6 +397,12 @@ export function ListenerTaggingScreen({
       return;
     }
 
+    if (!hasPendingAssignment(pendingListeners, selectedSegment.id)) {
+      assignmentVersions.current.set(selectedSegment.id, {
+        expectedRevision: selectedSegment.translationRevision ?? 0,
+        expectedInputRevision: selectedSegment.inputRevision ?? 0
+      });
+    }
     const nextPending = { ...pendingListeners, [selectedSegment.id]: listenerId };
     const nextSegmentId = advanceToNextUnset
       ? nextUnsetSegmentIdAfter(segments, selectedSegment.id, "listenerId", nextPending)
@@ -413,6 +422,7 @@ export function ListenerTaggingScreen({
       return;
     }
 
+    assignmentVersions.current.clear();
     setPendingListeners({});
     setMessage("未保存の割り当てを破棄しました");
   };
@@ -439,12 +449,16 @@ export function ListenerTaggingScreen({
     setIsSaving(true);
     setMessage("未保存の受話者割り当てを保存中");
 
+    const versions = new Map(assignmentVersions.current);
     const remaining: PendingAssignmentMap = { ...pendingListeners };
     const updatedSegments: CoreSegmentDto[] = [];
 
     try {
       for (const [segmentId, listenerId] of entries) {
+        const original = versions.get(segmentId);
+        if (!original) throw new Error(t("segments.recovery.changed"));
         const response = await updateSegment(coreConnection, {
+          ...original,
           projectPath: coreConnection.projectPath,
           segmentId,
           listenerId
@@ -456,6 +470,7 @@ export function ListenerTaggingScreen({
 
       if (!isCurrentSave()) return;
       setSegments((current) => applyUpdatedSegments(current, updatedSegments));
+      assignmentVersions.current.clear();
       setPendingListeners({});
       await refreshSegmentsAfterSave(`${entries.length}件の受話者割り当てを保存しました`, generation);
     } catch (error) {

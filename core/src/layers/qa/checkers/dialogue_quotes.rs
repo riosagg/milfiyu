@@ -46,6 +46,7 @@ impl QaChecker for DialogueQuotes {
                 Some(Assessment::Checked) => None,
                 Some(Assessment::Review) => {
                     findings.push(QaFinding {
+                        glossary_target: None,
                         rule_id: None,
                         code: "unbalanced_dialogue_quotes",
                         characters: None,

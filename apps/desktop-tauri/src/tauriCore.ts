@@ -359,14 +359,40 @@ export async function clearTauriLastProjectPath(): Promise<TauriLastProjectPathR
   return response;
 }
 
-export async function selectProjectFolderFromTauri(): Promise<string | null> {
+export type ProjectLanguages = { source: string; target: string };
+export type RecentProject = { projectPath: string; updatedAt: string; languages?: ProjectLanguages };
+export type ProjectHistory = { recent: RecentProject[]; lastCreateParent: string | null; defaultParent: string | null };
+export type HistoryRequest =
+  | { action: "read" | "clear" }
+  | { action: "opened"; path: string; created: boolean; languages: ProjectLanguages }
+  | { action: "remove"; path: string };
+
+export async function updateProjectHistory(request: HistoryRequest): Promise<ProjectHistory> {
+  const value = await window.__TAURI__?.core?.invoke?.("project_history", { request });
+  const { history, defaultParent } = (value ?? {}) as { history?: ProjectHistory & { version: number }; defaultParent?: string | null };
+  if (history?.version !== 1 || !Array.isArray(history.recent) || history.recent.length > 10 ||
+      !history.recent.every(entry => typeof entry?.projectPath === "string" && typeof entry.updatedAt === "string" &&
+        (entry.languages === undefined ||
+          (typeof entry.languages?.source === "string" && typeof entry.languages.target === "string"))) ||
+      !(history.lastCreateParent === null || typeof history.lastCreateParent === "string") ||
+      !(defaultParent === null || typeof defaultParent === "string")) {
+    throw new Error("invalid_history");
+  }
+  return { recent: history.recent, lastCreateParent: history.lastCreateParent, defaultParent };
+}
+
+export async function selectProjectFolderFromTauri(
+  purpose: "open" | "parent" | "empty" | "backup" = "open",
+  language = "ja",
+  initial?: string
+): Promise<string | null> {
   const invoke = window.__TAURI__?.core?.invoke;
 
   if (!invoke) {
     return null;
   }
 
-  const response = await invoke("select_project_folder");
+  const response = await invoke("select_project_folder", { purpose, language, initial });
 
   if (response === null || response === undefined) {
     return null;

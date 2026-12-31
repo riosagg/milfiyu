@@ -104,6 +104,8 @@ pub(crate) struct SegmentReorderResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SegmentListItem {
+    pub(crate) input_revision: i64,
+    pub(crate) translation_revision: i64,
     pub(crate) id: String,
     pub(crate) project_id: String,
     pub(crate) import_job_id: Option<String>,
@@ -261,7 +263,7 @@ pub(crate) fn list_segments(request: SegmentListRequest) -> Result<SegmentListRe
         .next()
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segments"))?
     {
-        segments.push(segment_item_from_row(row)?);
+        segments.push(segment_item_from_row(row, &connection)?);
     }
 
     attach_work_context_labels(&connection, &project.project_id, &mut segments)?;
@@ -317,7 +319,7 @@ fn select_all_segment_items(
         .next()
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segments"))?
     {
-        segments.push(segment_item_from_row(row)?);
+        segments.push(segment_item_from_row(row, connection)?);
     }
 
     Ok(segments)
@@ -420,126 +422,166 @@ pub(crate) fn source_ref_format(source_ref: &serde_json::Value) -> Option<String
         .filter(|value| !value.is_empty())
 }
 
+fn storage_error(_: rusqlite::Error) -> ApiError {
+    ApiError::internal("failed to access segment input")
+}
+
+// Old projects are readable without a schema write, even in read-only mode.
+pub(crate) fn has_input_revision(db: &Connection) -> Result<bool, ApiError> {
+    db.prepare_cached("SELECT 1 FROM pragma_table_info('segments') WHERE name='input_revision'")
+        .and_then(|mut s| s.exists([]))
+        .map_err(storage_error)
+}
+
+pub(crate) fn input_revision(db: &Connection, project: &str, id: &str) -> Result<i64, ApiError> {
+    if !has_input_revision(db)? {
+        return Ok(0);
+    }
+    db.prepare_cached("SELECT input_revision FROM segments WHERE project_id=?1 AND id=?2")
+        .and_then(|mut s| s.query_row(params![project, id], |r| r.get(0)))
+        .map_err(storage_error)
+}
+
+pub(crate) fn check_input(expected: Option<i64>, actual: i64) -> Result<(), ApiError> {
+    if expected.is_some_and(|v| v != actual) {
+        return Err(ApiError::conflict(
+            "segment_conflict",
+            "segment input changed since it was loaded",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct SegmentEdit {
+    pub(crate) expected_input: Option<i64>,
+    pub(crate) expected_translation: Option<i64>,
+    // Omitted, clear, or replace (including the empty string).
+    pub(crate) correction: Option<Option<String>>,
+    pub(crate) translation: Option<super::translation::TranslationUpdateRequest>,
+}
+
 pub(crate) fn update_segment(request: SegmentUpdateRequest) -> Result<SegmentListItem, ApiError> {
+    save_segment(request, SegmentEdit::default())
+}
+
+pub(crate) fn save_segment(
+    request: SegmentUpdateRequest,
+    edit: SegmentEdit,
+) -> Result<SegmentListItem, ApiError> {
+    use super::translation::history;
     let project = open_project(OpenProjectRequest {
         project_path: request.project_path,
     })?;
-    let project_path = validated_project_path(&project.project_path)?;
-    let db_path = project_path.join("project.db");
-    let connection =
-        crate::storage::open_project_database(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|_| ApiError::internal("failed to open project.db"))?;
-    let existing = select_segment_item(&connection, &project.project_id, &request.segment_id)?;
-    let segment_type = request.segment_type.unwrap_or(existing.segment_type);
-    let speaker_id = request.speaker_id.unwrap_or(existing.speaker_id);
-    let listener_id = request.listener_id.unwrap_or(existing.listener_id);
-    let mapping_status = request.mapping_status.unwrap_or(existing.mapping_status);
-    let updated_at = next_update_timestamp(&existing.updated_at);
+    let db_path = validated_project_path(&project.project_path)?.join("project.db");
+    let mut db = crate::storage::open_project_database(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(storage_error)?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage_error)?;
+    let id = &request.segment_id;
+    let current = select_segment_item(&tx, &project.project_id, id)?;
+    check_input(edit.expected_input, current.input_revision)?;
+    history::check_revision(edit.expected_translation, current.translation_revision)?;
 
-    connection
-        .execute(
-            "UPDATE segments
-            SET
-                segment_type = ?1,
-                speaker_id = ?2,
-                listener_id = ?3,
-                mapping_status = ?4,
-                updated_at = ?5
-            WHERE project_id = ?6 AND id = ?7",
-            params![
-                segment_type,
-                speaker_id,
-                listener_id,
-                mapping_status,
-                updated_at,
-                &project.project_id,
-                &request.segment_id
-            ],
-        )
-        .map_err(|_| ApiError::internal("failed to update segment"))?;
+    let kind = request
+        .segment_type
+        .as_ref()
+        .unwrap_or(&current.segment_type);
+    let speaker = request.speaker_id.as_ref().unwrap_or(&current.speaker_id);
+    let listener = request.listener_id.as_ref().unwrap_or(&current.listener_id);
+    let mapping = request
+        .mapping_status
+        .as_ref()
+        .unwrap_or(&current.mapping_status);
+    let corrected = match &edit.correction {
+        Some(text) => text
+            .as_deref()
+            .filter(|t| *t != current.imported_source_text),
+        None => current.corrected_source_text.as_deref(),
+    };
+    let source_changed = corrected != current.corrected_source_text.as_deref();
+    if source_changed
+        || kind != &current.segment_type
+        || speaker != &current.speaker_id
+        || listener != &current.listener_id
+        || mapping != &current.mapping_status
+    {
+        if !has_input_revision(&tx)? {
+            tx.execute_batch(
+                "ALTER TABLE segments ADD COLUMN input_revision INTEGER NOT NULL DEFAULT 0",
+            )
+            .map_err(storage_error)?;
+        }
+        let updated = next_update_timestamp(&current.updated_at);
+        let corrected_at = if source_changed {
+            corrected.map(|_| updated.as_str())
+        } else {
+            current.source_corrected_at.as_deref()
+        };
+        let status = if corrected.is_some() {
+            "corrected"
+        } else {
+            "none"
+        };
+        let changed = tx.execute("UPDATE segments SET segment_type=?1,speaker_id=?2,listener_id=?3,
+            mapping_status=?4,corrected_source_text=?5,source_correction_status=?6,source_corrected_at=?7,
+            updated_at=?8,input_revision=input_revision+1 WHERE project_id=?9 AND id=?10",
+            params![kind,speaker,listener,mapping,corrected,status,corrected_at,updated,project.project_id,id]).map_err(storage_error)?;
+        if changed != 1 {
+            return Err(ApiError::internal("segment was not saved"));
+        }
+    }
+    if let Some(translation) = edit.translation {
+        let row = super::translation::select_translation_record(&tx, &project.project_id, id)?;
+        history::apply(
+            &tx,
+            &project,
+            row,
+            &history::Change::Edit(translation),
+            None,
+        )?;
+    }
+    let saved = select_segment_item(&tx, &project.project_id, id)?;
+    tx.commit().map_err(storage_error)?;
+    Ok(saved)
+}
 
-    select_segment_item(&connection, &project.project_id, &request.segment_id)
+fn correct_source(
+    project_path: String,
+    segment_id: String,
+    correction: Option<String>,
+) -> Result<SegmentListItem, ApiError> {
+    save_segment(
+        SegmentUpdateRequest {
+            project_path,
+            segment_id,
+            segment_type: None,
+            speaker_id: None,
+            listener_id: None,
+            mapping_status: None,
+        },
+        SegmentEdit {
+            correction: Some(correction),
+            ..Default::default()
+        },
+    )
 }
 
 pub(crate) fn update_segment_source_correction(
     request: SegmentSourceCorrectionUpdateRequest,
 ) -> Result<SegmentListItem, ApiError> {
-    let project = open_project(OpenProjectRequest {
-        project_path: request.project_path,
-    })?;
-    let project_path = validated_project_path(&project.project_path)?;
-    let db_path = project_path.join("project.db");
-    let connection =
-        crate::storage::open_project_database(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|_| ApiError::internal("failed to open project.db"))?;
-    let existing = select_segment_item(&connection, &project.project_id, &request.segment_id)?;
-    let updated_at = next_update_timestamp(&existing.updated_at);
-
-    if request.corrected_source_text == existing.imported_source_text {
-        connection
-            .execute(
-                "UPDATE segments
-                SET
-                    corrected_source_text = NULL,
-                    source_correction_status = 'none',
-                    source_corrected_at = NULL,
-                    updated_at = ?1
-                WHERE project_id = ?2 AND id = ?3",
-                params![updated_at, &project.project_id, &request.segment_id],
-            )
-            .map_err(|_| ApiError::internal("failed to clear source correction"))?;
-    } else {
-        connection
-            .execute(
-                "UPDATE segments
-                SET
-                    corrected_source_text = ?1,
-                    source_correction_status = 'corrected',
-                    source_corrected_at = ?2,
-                    updated_at = ?3
-                WHERE project_id = ?4 AND id = ?5",
-                params![
-                    request.corrected_source_text,
-                    updated_at,
-                    updated_at,
-                    &project.project_id,
-                    &request.segment_id
-                ],
-            )
-            .map_err(|_| ApiError::internal("failed to update source correction"))?;
-    }
-
-    select_segment_item(&connection, &project.project_id, &request.segment_id)
+    correct_source(
+        request.project_path,
+        request.segment_id,
+        Some(request.corrected_source_text),
+    )
 }
 
 pub(crate) fn clear_segment_source_correction(
     request: SegmentSourceCorrectionClearRequest,
 ) -> Result<SegmentListItem, ApiError> {
-    let project = open_project(OpenProjectRequest {
-        project_path: request.project_path,
-    })?;
-    let project_path = validated_project_path(&project.project_path)?;
-    let db_path = project_path.join("project.db");
-    let connection =
-        crate::storage::open_project_database(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|_| ApiError::internal("failed to open project.db"))?;
-    let existing = select_segment_item(&connection, &project.project_id, &request.segment_id)?;
-    let updated_at = next_update_timestamp(&existing.updated_at);
-
-    connection
-        .execute(
-            "UPDATE segments
-            SET
-                corrected_source_text = NULL,
-                source_correction_status = 'none',
-                source_corrected_at = NULL,
-                updated_at = ?1
-            WHERE project_id = ?2 AND id = ?3",
-            params![updated_at, &project.project_id, &request.segment_id],
-        )
-        .map_err(|_| ApiError::internal("failed to clear source correction"))?;
-
-    select_segment_item(&connection, &project.project_id, &request.segment_id)
+    correct_source(request.project_path, request.segment_id, None)
 }
 
 pub(crate) fn reorder_segments(
@@ -714,7 +756,7 @@ fn select_segment_items_ordered_by_display_order(
         .next()
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segments"))?
     {
-        segments.push(segment_item_from_row(row)?);
+        segments.push(segment_item_from_row(row, connection)?);
     }
 
     attach_work_context_labels(connection, project_id, &mut segments)?;
@@ -768,13 +810,16 @@ fn select_segment_item(
         ));
     };
 
-    let mut segment = segment_item_from_row(row)?;
+    let mut segment = segment_item_from_row(row, connection)?;
     attach_work_context_labels(connection, project_id, std::slice::from_mut(&mut segment))?;
 
     Ok(segment)
 }
 
-fn segment_item_from_row(row: &Row<'_>) -> Result<SegmentListItem, ApiError> {
+fn segment_item_from_row(
+    row: &Row<'_>,
+    connection: &Connection,
+) -> Result<SegmentListItem, ApiError> {
     let source_ref_json: String = row
         .get(18)
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segments"))?;
@@ -796,13 +841,17 @@ fn segment_item_from_row(row: &Row<'_>) -> Result<SegmentListItem, ApiError> {
         .unwrap_or_else(|| imported_source_text.clone());
     let has_source_correction = corrected_source_text.is_some();
 
+    let id: String = row
+        .get(0)
+        .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segment"))?;
+    let project_id: String = row
+        .get(1)
+        .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segment"))?;
     Ok(SegmentListItem {
-        id: row
-            .get(0)
-            .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segments"))?,
-        project_id: row
-            .get(1)
-            .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segments"))?,
+        input_revision: input_revision(connection, &project_id, &id)?,
+        translation_revision: super::translation::history::revision(connection, &project_id, &id)?,
+        id,
+        project_id,
         import_job_id: row
             .get(2)
             .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read segments"))?,

@@ -4,6 +4,7 @@ mod dialogue;
 pub(crate) mod export;
 pub(crate) mod glossary;
 pub(crate) mod imports;
+mod names;
 pub(crate) mod qa;
 pub(crate) mod relations;
 pub(crate) mod segments;

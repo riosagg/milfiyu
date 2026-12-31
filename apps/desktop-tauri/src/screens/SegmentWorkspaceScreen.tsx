@@ -1,6 +1,6 @@
+import { useRunRecovery } from "./useRunRecovery";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import {
-  clearSegmentSourceCorrection,
   CoreClientError,
   estimateTranslationContext,
   executeTranslationRun,
@@ -12,7 +12,6 @@ import {
   previewTranslationProviderBatch,
   providerTranslationPreview,
   reorderSegments,
-  updateSegmentSourceCorrection,
   updateTranslation,
   updateSegment,
   type CoreCharacterDto,
@@ -91,9 +90,22 @@ type SegmentWorkspaceScreenProps = {
 
 type SegmentDetailTab = "read" | "edit" | "context";
 type TranslationPaneTab = "normal" | "batchPlan";
-type RunPlanTargetMode = "selected" | "range" | "untranslated" | "errors" | "filtered";
+type RunPlanTargetMode = "recovery" | "selected" | "range" | "untranslated" | "errors" | "filtered";
 type TranslationRunAction = "execute" | "retry";
+type RetryTarget = { inputRevision: number; displayOrder?: number };
+type RunRetry = {
+  runId: string;
+  settingsKey: string;
+  failed: ReadonlyMap<string, RetryTarget>;
+};
 type ProviderAction = TranslationRunAction | "single" | "batch";
+type PreviewVersions = ReturnType<typeof previewVersions>;
+type BatchPreview = CoreProviderTranslationBatchResponse & {
+  versions: PreviewVersions;
+  conflicts: ReadonlySet<string>;
+  saveFailed: boolean;
+};
+type PendingReplacement = { action: ProviderAction } | { profile: CoreTranslationProfile };
 type TranslationRunClientBatch = Pick<
   CoreTranslationRunPlanBatch,
   "batchIndex" | "segmentIds" | "displayOrderStart" | "displayOrderEnd"
@@ -173,7 +185,10 @@ export function SegmentWorkspaceScreen({
   const { language, t } = useI18n();
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingCharacters, setIsLoadingCharacters] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
+  const [savingMetadata, setIsSaving] = useState(false);
+  const [edit, setEdit] = useState<{ base: SegmentRow; draft: SegmentMetadataDraft } | null>(null);
+  const [discardEdit, setDiscardEdit] = useState(false);
+  const [replacement, setReplacement] = useState<PendingReplacement | null>(null);
   const [saveMessage, setSaveMessage] = useState("未保存");
   const [characterOptions, setCharacterOptions] = useState<CharacterCandidateOption[]>([]);
   const [hasLoadedCharacterCandidates, setHasLoadedCharacterCandidates] = useState(false);
@@ -210,7 +225,7 @@ export function SegmentWorkspaceScreen({
   const [translationRunResult, setTranslationRunResult] = useState<CoreTranslationRunExecuteResponse | null>(null);
   const [translationRunMessage, setTranslationRunMessage] = useState("翻訳実行は未開始です");
   const [runPlanExecuteSegmentIds, setRunPlanExecuteSegmentIds] = useState<string[]>([]);
-  const [translationRunRetryKey, setTranslationRunRetryKey] = useState<string | null>(null);
+  const [runRetry, setRunRetry] = useState<RunRetry | null>(null);
   const [translationRunProgress, setTranslationRunProgress] = useState<TranslationRunProgress | null>(null);
   const [isTranslationRunStopRequested, setIsTranslationRunStopRequested] = useState(false);
   const [translationProfile, setTranslationProfile] = useState<CoreTranslationProfile>("general");
@@ -218,13 +233,15 @@ export function SegmentWorkspaceScreen({
   const [isLoadingProviderTranslationBatch, setIsLoadingProviderTranslationBatch] = useState(false);
   const [isSavingProviderTranslation, setIsSavingProviderTranslation] = useState(false);
   const [isSavingProviderTranslationBatch, setIsSavingProviderTranslationBatch] = useState(false);
-  const [providerTranslationResult, setProviderTranslationResult] = useState<CoreProviderTranslationResponse | null>(null);
-  const [providerTranslationBatchResult, setProviderTranslationBatchResult] =
-    useState<CoreProviderTranslationBatchResponse | null>(null);
+  const isSaving = savingMetadata || isSavingProviderTranslation || isSavingProviderTranslationBatch;
+  const workspaceGeneration = useRef(0);
+  const previewGeneration = useRef(0);
+  // Version snapshots belong to the result, never to the currently visible page.
+  const [providerTranslationResult, setProviderTranslationResult] =
+    useState<(CoreProviderTranslationResponse & { versions: PreviewVersions }) | null>(null);
+  const [providerTranslationBatchResult, setProviderTranslationBatchResult] = useState<BatchPreview | null>(null);
   const [providerTranslationBatchMessage, setProviderTranslationBatchMessage] = useState("まとめてプレビューは未実行です");
   const [providerBatchSaveMessage, setProviderBatchSaveMessage] = useState("まとめて保存は未実行です");
-  const [savedProviderBatchResultKey, setSavedProviderBatchResultKey] = useState<string | null>(null);
-  const [failedProviderBatchSaveIds, setFailedProviderBatchSaveIds] = useState<Set<string>>(() => new Set());
   const [providerTranslationMessage, setProviderTranslationMessage] = useState("まだ実行していません");
   const [providerSaveMessage, setProviderSaveMessage] = useState("翻訳結果は未保存です");
   const [savedProviderResultKey, setSavedProviderResultKey] = useState<string | null>(null);
@@ -375,13 +392,28 @@ export function SegmentWorkspaceScreen({
       return {
         ...row,
         previewTranslation: preview.translatedText,
-        previewTranslationStatus: failedProviderBatchSaveIds.has(preview.segmentId) ? "failed" as const : "unsaved" as const
+        previewTranslationStatus: providerTranslationBatchResult.saveFailed || providerTranslationBatchResult.conflicts.has(preview.segmentId) ? "failed" as const : "unsaved" as const
       };
     });
-  }, [displayRows, failedProviderBatchSaveIds, providerBatchPreviewBySegmentId, providerTranslationBatchResult]);
+  }, [displayRows, providerBatchPreviewBySegmentId, providerTranslationBatchResult]);
   const selectedRow =
     displayRows.find((row) => (display.selectedRowId ? segmentRowKey(row) === display.selectedRowId : row.no === display.selectedNo)) ??
     displayRows[0];
+  const editingRow = edit?.base.segmentId === selectedRow?.segmentId ? edit : null;
+  const navigationLocked = isSaving || Boolean(edit) || isExecutingTranslationRun;
+  const changeDraft = (draft: SegmentMetadataDraft) => {
+    if (!selectedRow?.segmentId || saveRequestInFlightRef.current) return;
+    const base = editingRow?.base ?? selectedRow;
+    const initial = metadataDraft(base);
+    const changed = (Object.keys(initial) as (keyof SegmentMetadataDraft)[]).some(key => initial[key] !== draft[key]);
+    setEdit(changed ? { base, draft } : null);
+  };
+  const guardDraft = () => {
+    if (!edit) return false;
+    setDetailTab("edit");
+    document.getElementById("segment-source-text")?.focus();
+    return true;
+  };
   const selectedDetail = useMemo(
     () => detailFromSegmentRow(selectedRow, display.dataSource),
     [display.dataSource, selectedRow]
@@ -398,6 +430,8 @@ export function SegmentWorkspaceScreen({
     visibleSegmentIds.length > 0 && visibleSegmentIds.every((segmentId) => selectedSegmentIds.has(segmentId));
   const currentProjectPath = coreConnection.projectPath.trim();
   const isProjectOpen = Boolean(currentProject && currentProject.projectPath === currentProjectPath);
+  const recovery = useRunRecovery(coreConnection,
+    runPlanTargetMode === "recovery" && display.dataSource === "core" && isProjectOpen, isExecutingTranslationRun);
   const segmentPageStart = display.dataSource === "core" && display.rows.length > 0 ? display.offset + 1 : 0;
   const segmentPageEnd = display.dataSource === "core" ? Math.min(display.offset + display.rows.length, display.total) : display.rows.length;
   const hasProjectWideSegmentFilters = Boolean(coreSegmentFilters);
@@ -414,10 +448,49 @@ export function SegmentWorkspaceScreen({
     () => (runPlanTargetMode === "selected" || runPlanTargetMode === "range" ? selectedVisibleSegmentIds.join("|") : "selection:not-used"),
     [runPlanTargetMode, selectedVisibleSegmentIds]
   );
+  const inputKey = JSON.stringify(displayRows.map(row => [row.segmentId, row.inputRevision ?? 0]));
+  useLayoutEffect(() => {
+    saveRequestInFlightRef.current = false;
+    setEdit(null);
+    setDiscardEdit(false);
+    setReplacement(null);
+    setIsSaving(false);
+    setIsSavingProviderTranslation(false);
+    setIsSavingProviderTranslationBatch(false);
+    setIsLoadingProviderTranslation(false);
+    setIsLoadingProviderTranslationBatch(false);
+    setProviderTranslationResult(null);
+    setProviderTranslationBatchResult(null);
+    setPendingSend(null);
+    return () => {
+      workspaceGeneration.current++;
+      previewGeneration.current++;
+    };
+  }, [currentProjectPath, coreConnection.baseUrl, coreConnection.token]);
+
+  // Invalidate late responses without dropping already generated batch text.
+  useLayoutEffect(() => {
+    previewGeneration.current++;
+    setPendingSend(null);
+  }, [inputKey, translationProfile, selectedRow?.segmentId]);
+  useLayoutEffect(() => {
+    setProviderTranslationBatchResult(current => {
+      if (!current) return null;
+      const conflicts = new Set(current.conflicts);
+      for (const row of displayRows) {
+        const id = row.segmentId;
+        if (id && current.segmentOrder.includes(id) && !matchesVersions(row, current.versions)) conflicts.add(id);
+      }
+      return conflicts.size === current.conflicts.size ? current : { ...current, conflicts };
+    });
+  }, [displayRows, providerTranslationBatchResult]);
+
   const runPlanConditionsKey = JSON.stringify([
+    inputKey,
     coreConnection.baseUrl, coreConnection.token, currentProjectPath, display.dataSource, isProjectOpen,
     selectedRow?.segmentId, translationProfile, runPlanBatchSize.trim(), runPlanIncludeReviewed,
     runPlanIncludeManualFixed, runPlanTargetMode, runPlanFilterKey, providerPreviewSettings.contextBudget.trim(),
+    runPlanTargetMode === "recovery" ? [recovery.runId, recovery.request, recovery.ids] : null,
     displayRows.map((row) => [row.segmentId, row.no])
   ]);
   const runPlanRequestKey = JSON.stringify([runPlanConditionsKey, runPlanSelectionKey]);
@@ -425,21 +498,18 @@ export function SegmentWorkspaceScreen({
     setPendingSend(null);
   }, [providerPreviewSettings.baseUrl, providerPreviewSettings.providerMode, runPlanRequestKey]);
   const runPlanTargetSegmentIds =
+    runPlanTargetMode === "recovery" ? recovery.ids ?? EMPTY_RUN_PLAN_TARGET_SEGMENT_IDS :
     runPlanTargetMode === "selected" || runPlanTargetMode === "range"
       ? selectedVisibleSegmentIds
       : EMPTY_RUN_PLAN_TARGET_SEGMENT_IDS;
   const canGoPreviousSegmentPage =
-    display.dataSource === "core" && isProjectOpen && display.offset > 0 && !isLoading && !isSaving && !isExecutingTranslationRun;
+    display.dataSource === "core" && isProjectOpen && display.offset > 0 && !isLoading && !navigationLocked;
   const canGoNextSegmentPage =
     display.dataSource === "core" &&
     isProjectOpen &&
     display.offset + display.limit < display.total &&
     !isLoading &&
-    !isSaving &&
-    !isExecutingTranslationRun;
-  const providerBatchPreviewKey = providerTranslationBatchResult
-    ? providerBatchResultKey(currentProjectPath, providerTranslationBatchResult)
-    : null;
+    !navigationLocked;
   const rowNumberBySegmentId = useMemo(() => {
     const rowNumbers = new Map<string, number>();
 
@@ -454,10 +524,10 @@ export function SegmentWorkspaceScreen({
   const providerBatchOrderSummary = providerTranslationBatchResult
     ? formatProviderBatchOrderSummary(t, providerTranslationBatchResult.segmentOrder, rowNumberBySegmentId)
     : "";
-  const isProviderBatchSaved = Boolean(providerBatchPreviewKey && savedProviderBatchResultKey === providerBatchPreviewKey);
-  const selectedBatchMatchesPreview = providerTranslationBatchResult
-    ? sameSegmentIdSet(selectedVisibleSegmentIds, providerTranslationBatchResult.segmentOrder)
-    : false;
+  const batchSaveIds = providerTranslationBatchResult?.segmentOrder.filter(
+    id => !providerTranslationBatchResult.conflicts.has(id)
+  ) ?? [];
+  const selectedBatchMatchesPreview = batchSaveIds.length > 0 && sameSegmentIdSet(selectedVisibleSegmentIds, batchSaveIds);
   const selectionDisabled = display.dataSource !== "core" || !isProjectOpen || isReordering || isSaving || isExecutingTranslationRun;
   const canReorderSelection =
     !selectionDisabled &&
@@ -508,9 +578,11 @@ export function SegmentWorkspaceScreen({
     Number.isInteger(providerContextBudget) &&
     providerContextBudget > 0 &&
     providerContextBudget <= 1_000_000;
+  // A filtered refresh may remove both saved and failed rows. The plan still
+  // depends on the visible selection, but retry belongs to the original run.
   const translationRunSettingsKey = useMemo(
     () =>
-      [
+      JSON.stringify([
         currentProjectPath,
         display.dataSource,
         isProjectOpen ? "open" : "closed",
@@ -519,7 +591,6 @@ export function SegmentWorkspaceScreen({
         runPlanIncludeReviewed ? "reviewed:on" : "reviewed:off",
         runPlanIncludeManualFixed ? "manual:on" : "manual:off",
         runPlanTargetMode,
-        runPlanSelectionKey,
         runPlanFilterKey,
         providerPreviewSettings.baseUrl.trim(),
         providerPreviewSettings.providerMode,
@@ -531,7 +602,7 @@ export function SegmentWorkspaceScreen({
         providerPreviewSettings.contextBudget.trim(),
         "surrounding:true:1:1",
         "layers:characters:relations:glossary:confirmed-only"
-      ].join("::"),
+      ]),
     [
       currentProjectPath,
       display.dataSource,
@@ -548,7 +619,6 @@ export function SegmentWorkspaceScreen({
       runPlanIncludeManualFixed,
       runPlanIncludeReviewed,
       runPlanFilterKey,
-      runPlanSelectionKey,
       runPlanTargetMode,
       translationProfile
     ]
@@ -625,8 +695,19 @@ export function SegmentWorkspaceScreen({
     () => failedSegmentIdsFromTranslationRun(translationRunResult),
     [translationRunResult]
   );
-  const isTranslationRunRetryStale =
-    Boolean(translationRunResult && translationRunRetryKey !== translationRunSettingsKey);
+  // Core records the post-failure translation revision. Comparing it with
+  // the plan's pre-failure revision would reject a legitimate retry.
+  const retryTargetChanged = Boolean(runRetry && displayRows.some(row => {
+    if (!row.segmentId) return false;
+    const target = runRetry.failed.get(row.segmentId);
+    return target && (target.inputRevision !== (row.inputRevision ?? 0) ||
+      (target.displayOrder !== undefined && target.displayOrder !== row.no));
+  }));
+  useLayoutEffect(() => {
+    if (retryTargetChanged) setRunRetry(null);
+  }, [retryTargetChanged]);
+  const isTranslationRunRetryStale = Boolean(!isExecutingTranslationRun && failedTranslationRunSegmentIds.length &&
+    (runRetry?.settingsKey !== translationRunSettingsKey || retryTargetChanged));
   const canRetryFailedTranslationRun =
     display.dataSource === "core" &&
     isProjectOpen &&
@@ -647,6 +728,8 @@ export function SegmentWorkspaceScreen({
     !isSavingProviderTranslation &&
     !isSavingProviderTranslationBatch &&
     !isExecutingTranslationRun;
+  const previewBusy = isLoadingProviderTranslation || isLoadingProviderTranslationBatch;
+  const providerBusy = previewBusy || isSaving || isLoading || isReordering || isExecutingTranslationRun;
   const canRunProviderTranslation =
     display.dataSource === "core" &&
     isProjectOpen &&
@@ -658,8 +741,7 @@ export function SegmentWorkspaceScreen({
     Number.isFinite(Number(providerPreviewSettings.temperature)) &&
     Boolean(providerPreviewSettings.timeoutMs.trim()) &&
     Number.isInteger(Number(providerPreviewSettings.timeoutMs)) &&
-    !isLoadingProviderTranslation &&
-    !isExecutingTranslationRun;
+    !providerBusy;
   const canRunProviderTranslationBatch =
     display.dataSource === "core" &&
     isProjectOpen &&
@@ -672,8 +754,7 @@ export function SegmentWorkspaceScreen({
     Number.isFinite(Number(providerPreviewSettings.temperature)) &&
     Boolean(providerPreviewSettings.timeoutMs.trim()) &&
     Number.isInteger(Number(providerPreviewSettings.timeoutMs)) &&
-    !isLoadingProviderTranslationBatch &&
-    !isExecutingTranslationRun;
+    !providerBusy;
   const providerSettingsIssue = !providerPreviewSettings.model.trim()
     ? "モデル名を入力してください。"
     : !hasRuntimeProviderApiKey
@@ -684,10 +765,8 @@ export function SegmentWorkspaceScreen({
     display.dataSource === "core" &&
     isProjectOpen &&
     Boolean(providerTranslationBatchResult) &&
-    Boolean(providerBatchPreviewKey) &&
     selectedBatchMatchesPreview &&
-    !isProviderBatchSaved &&
-    !isSavingProviderTranslationBatch;
+    !providerBusy;
 
   useLayoutEffect(() => () => {
     contextEstimateRequestSeqRef.current += 1;
@@ -701,7 +780,7 @@ export function SegmentWorkspaceScreen({
       translationRunRef.current.stopRequested = true;
       translationRunRef.current.detached = true;
     }
-  }, [currentProjectPath]);
+  }, [currentProjectPath, coreConnection.baseUrl, coreConnection.token]);
 
   useEffect(() => {
     setIsLoading(false);
@@ -739,20 +818,18 @@ export function SegmentWorkspaceScreen({
     setRunPlanMessage("分割計画は未作成です");
     setRunPlanExecuteSegmentIds([]);
     setTranslationRunResult(null);
-    setTranslationRunRetryKey(null);
+    setRunRetry(null);
     setTranslationRunProgress(null);
     setTranslationRunMessage("翻訳実行は未開始です");
     setProviderTranslationResult(null);
     setProviderTranslationBatchResult(null);
     setProviderTranslationBatchMessage("まとめてプレビューは未実行です");
     setProviderBatchSaveMessage("まとめて保存は未実行です");
-    setSavedProviderBatchResultKey(null);
-    setFailedProviderBatchSaveIds(new Set());
     setProviderTranslationMessage("まだ実行していません");
     setProviderSaveMessage("翻訳結果は未保存です");
     setSavedProviderResultKey(null);
     autoLoadedPreviewKeyRef.current = null;
-  }, [currentProjectPath]);
+  }, [currentProjectPath, coreConnection.baseUrl, coreConnection.token]);
 
   useEffect(() => {
     setSegmentChapterFilter((current) => validSegmentFilterValue(current, segmentFilterOptions.chapter));
@@ -799,7 +876,7 @@ export function SegmentWorkspaceScreen({
     setProviderTranslationMessage(selectedRow?.segmentId ? "まだ実行していません" : "セグメントを選択してください");
     setProviderSaveMessage("翻訳結果は未保存です");
     setSavedProviderResultKey(null);
-  }, [selectedRow?.segmentId]);
+  }, [selectedRow?.segmentId, selectedRow?.inputRevision]);
 
   useEffect(() => {
     setRunPlanPreview(null);
@@ -809,8 +886,6 @@ export function SegmentWorkspaceScreen({
     setProviderTranslationBatchResult(null);
     setProviderTranslationBatchMessage("翻訳対象が変わりました。まとめてプレビューは未実行です");
     setProviderBatchSaveMessage("まとめて保存は未実行です");
-    setSavedProviderBatchResultKey(null);
-    setFailedProviderBatchSaveIds(new Set());
   }, [translationProfile]);
 
   useEffect(() => {
@@ -818,11 +893,6 @@ export function SegmentWorkspaceScreen({
       setProviderTranslationBatchMessage(
         selectedVisibleSegmentIds.length >= 2 ? "まとめてプレビューは未実行です" : "2件以上チェックするとまとめてプレビューできます"
       );
-      return;
-    }
-
-    if (!sameSegmentIdSet(selectedVisibleSegmentIds, providerTranslationBatchResult.segmentOrder)) {
-      setProviderTranslationBatchMessage("選択が変わりました。保存するには同じ行を選び直すか、再プレビューしてください");
     }
   }, [providerTranslationBatchResult, selectedVisibleSegmentIds]);
 
@@ -846,7 +916,8 @@ export function SegmentWorkspaceScreen({
       setTranslationRunMessage("翻訳条件が変更されています。翻訳計画を再作成してください。");
     } else if (!runPlanTarget) {
       setRunPlanMessage(
-        runPlanTargetMode === "untranslated"
+        runPlanTargetMode === "recovery" ? t("segments.recovery.title")
+          : runPlanTargetMode === "untranslated"
           ? "未翻訳行を対象にできます"
           : runPlanTargetMode === "filtered"
           ? "現在のフィルターに一致する全件を対象にできます"
@@ -866,7 +937,7 @@ export function SegmentWorkspaceScreen({
   }, [runPlanRequestKey]);
 
   const loadSegmentList = async (offset?: number, filters = coreSegmentFilters) => {
-    if (saveRequestInFlightRef.current) return;
+    if (saveRequestInFlightRef.current || edit) return;
     invalidateContextEstimate();
     const requestSequence = ++segmentListRequestSequenceRef.current;
     setIsLoading(true);
@@ -903,16 +974,17 @@ export function SegmentWorkspaceScreen({
     const projectPath = currentProjectPath;
     const loadKey = JSON.stringify([projectPath, segmentPageSize]);
 
-    if (!isProjectOpen || !projectPath || isLoading || autoLoadedSegmentsKeyRef.current === loadKey) {
+    if (edit || !isProjectOpen || !projectPath || isLoading || autoLoadedSegmentsKeyRef.current === loadKey) {
       return;
     }
 
     autoLoadedSegmentsKeyRef.current = loadKey;
     void loadSegmentList(display.limit === segmentPageSize ? undefined : 0);
-  }, [currentProject?.projectPath, currentProjectPath, display.dataSource, display.rows.length, isLoading, isProjectOpen, segmentPageSize]);
+  }, [edit, currentProject?.projectPath, currentProjectPath, display.dataSource, display.rows.length, isLoading, isProjectOpen, segmentPageSize]);
 
   const saveSelectedSegment = async (draft: SegmentMetadataDraft) => {
-    if (saveRequestInFlightRef.current || isLoading) return;
+    if (saveRequestInFlightRef.current || isLoading || isReordering || isExecutingTranslationRun) return;
+    const generation = workspaceGeneration.current;
     if (display.dataSource !== "core" || !selectedRow?.segmentId) {
       setSaveMessage("プロジェクトデータ表示時のみ保存できます");
       return;
@@ -928,114 +1000,75 @@ export function SegmentWorkspaceScreen({
       return;
     }
 
-    // Invalidate before the first write: later source/translation writes can fail after metadata commits.
+    // Keep pending diagnostics and late provider results out of the new draft.
+    previewGeneration.current++;
     invalidateContextEstimate();
     saveRequestInFlightRef.current = true;
     setIsSaving(true);
     setSaveMessage("保存中");
 
     try {
+      const base = editingRow?.base ?? selectedRow;
       const nextTranslatedText = draft.translatedText.trim() ? draft.translatedText : null;
-      const hasTranslationChange = draft.translatedText !== editableTranslationText(selectedRow);
-      const importedSourceText = selectedRow.importedSource ?? selectedRow.source;
-      const hasSourceChange = draft.sourceText !== selectedRow.source;
+      const hasTranslationChange = draft.translatedText !== editableTranslationText(base);
+      const importedSourceText = base.importedSource ?? base.source;
+      const hasSourceChange = draft.sourceText !== base.source;
+      const speaker = draft.speakerId.trim() || null;
+      const listener = draft.listenerId.trim() || null;
       const response = await updateSegment(coreConnection, {
         projectPath: coreConnection.projectPath,
         segmentId: selectedRow.segmentId,
-        segmentType: draft.segmentType,
-        speakerId: draft.speakerId.trim() ? draft.speakerId.trim() : null,
-        listenerId: draft.listenerId.trim() ? draft.listenerId.trim() : null,
-        mappingStatus: draft.mappingStatus
-      });
-      let latestSegment = response.segment;
-
-      if (hasSourceChange) {
-        const sourceResponse =
-          draft.sourceText === importedSourceText
-            ? await clearSegmentSourceCorrection(coreConnection, {
-                projectPath: coreConnection.projectPath,
-                segmentId: selectedRow.segmentId
-              })
-            : await updateSegmentSourceCorrection(coreConnection, {
-                projectPath: coreConnection.projectPath,
-                segmentId: selectedRow.segmentId,
-                correctedSourceText: draft.sourceText
-              });
-        latestSegment = sourceResponse.segment;
-      }
-
-      if (hasTranslationChange) {
-        const translationResponse = await updateTranslation(coreConnection, {
-          projectPath: coreConnection.projectPath,
-          segmentId: selectedRow.segmentId,
+        expectedInputRevision: base.inputRevision ?? 0,
+        expectedRevision: base.translationRevision ?? 0,
+        ...(draft.segmentType !== (base.segmentType ?? "unknown") && { segmentType: draft.segmentType }),
+        ...(speaker !== (base.speakerId ?? null) && { speakerId: speaker }),
+        ...(listener !== (base.listenerId ?? null) && { listenerId: listener }),
+        ...(draft.mappingStatus !== (base.mappingStatus ?? "raw_imported") && { mappingStatus: draft.mappingStatus }),
+        ...(hasSourceChange && { correctedSourceText: draft.sourceText === importedSourceText ? null : draft.sourceText }),
+        ...(hasTranslationChange && {
           translatedText: nextTranslatedText,
           translationStatus: nextTranslatedText ? "manual_fixed" : "untranslated"
-        });
-
-        onDisplayChange((current) => ({
-          ...current,
-          rows: current.rows.map((row) =>
-            row.segmentId === translationResponse.translation.segmentId
-              ? {
-                  ...row,
-                  source: latestSegment.sourceText,
-                  importedSource: latestSegment.importedSourceText,
-                  correctedSource: latestSegment.correctedSourceText,
-                  effectiveSource: latestSegment.effectiveSourceText,
-                  hasSourceCorrection: latestSegment.hasSourceCorrection,
-                  sourceCorrectionStatus: latestSegment.sourceCorrectionStatus,
-                  sourceCorrectedAt: latestSegment.sourceCorrectedAt,
-                  segmentType: latestSegment.segmentType,
-                  speakerId: latestSegment.speakerId,
-                  listenerId: latestSegment.listenerId,
-                  mappingStatus: latestSegment.mappingStatus,
-                  translation: translationResponse.translation.translatedText ?? "-",
-                  translationStatus: translationResponse.translation.translationStatus,
-                  status: coreStatusToWorkStatus(
-                    latestSegment.mappingStatus ?? "raw_imported",
-                    translationResponse.translation.translationStatus
-                  )
-                }
-              : row
-          ),
-          loadMessage: "セグメントを保存しました"
-        }));
-
+        })
+      });
+      if (generation !== workspaceGeneration.current) return;
+      setEdit(null);
+      if (editingRow && runRetry?.failed.has(selectedRow.segmentId)) setRunRetry(null);
+      setProviderTranslationResult(null);
+      onApplyUpdatedCoreSegment(response.segment);
+      if (hasTranslationChange) {
         try {
           await onLoadCoreSegments(undefined, undefined, coreSegmentFilters);
         } catch {
+          if (generation !== workspaceGeneration.current) return;
           setSaveMessage("保存しました。セグメント一覧の再読込は手動で確認してください");
           return;
         }
-      } else {
-        onApplyUpdatedCoreSegment(latestSegment);
       }
 
+      if (generation !== workspaceGeneration.current) return;
       setSaveMessage("保存しました");
       autoLoadedPreviewKeyRef.current = null;
       setContextPreview(null);
       setContextPreviewMessage("メタデータを保存しました。コンテキストを再読み込みできます");
       setMockTranslationPreview(null);
       setMockTranslationMessage("メタデータを保存しました。サンプル翻訳は必要に応じて再実行してください");
-      setProviderTranslationResult(null);
-      setProviderTranslationBatchResult(null);
-      setProviderTranslationBatchMessage("メタデータを保存しました。必要に応じて再実行してください");
-      setProviderBatchSaveMessage("まとめて保存は未実行です");
-      setSavedProviderBatchResultKey(null);
-      setFailedProviderBatchSaveIds(new Set());
       setProviderTranslationMessage("メタデータを保存しました。必要に応じて再実行してください");
       setProviderSaveMessage("翻訳結果は未保存です");
       setSavedProviderResultKey(null);
     } catch (error) {
+      if (generation !== workspaceGeneration.current) return;
       setSaveMessage(localizedErrorMessage(language, error, "保存でエラーが発生しました"));
     } finally {
-      saveRequestInFlightRef.current = false;
-      setIsSaving(false);
+      if (generation === workspaceGeneration.current) {
+        saveRequestInFlightRef.current = false;
+        setIsSaving(false);
+      }
     }
   };
 
   const clearSelectedSourceCorrection = async () => {
-    if (saveRequestInFlightRef.current || isLoading) return;
+    if (saveRequestInFlightRef.current || isLoading || isReordering || isExecutingTranslationRun || guardDraft()) return;
+    const generation = workspaceGeneration.current;
     if (display.dataSource !== "core" || !selectedRow?.segmentId || !currentProjectPath || !isProjectOpen) {
       setSaveMessage("Dashboardでプロジェクトを開いてから操作してください");
       return;
@@ -1047,32 +1080,37 @@ export function SegmentWorkspaceScreen({
     setSaveMessage("取り込み時の原文に戻しています");
 
     try {
-      const response = await clearSegmentSourceCorrection(coreConnection, {
+      previewGeneration.current++;
+      const response = await updateSegment(coreConnection, {
+        expectedInputRevision: selectedRow.inputRevision ?? 0,
+        expectedRevision: selectedRow.translationRevision ?? 0,
+        correctedSourceText: null,
         projectPath: coreConnection.projectPath,
         segmentId: selectedRow.segmentId
       });
+      if (generation !== workspaceGeneration.current) return;
+      setProviderTranslationResult(null);
       onApplyUpdatedCoreSegment(response.segment);
 
       try {
         await onLoadCoreSegments(undefined, undefined, coreSegmentFilters);
       } catch {
+        if (generation !== workspaceGeneration.current) return;
         setSaveMessage("原文を戻しました。セグメント一覧の再読込は手動で確認してください");
         return;
       }
 
+      if (generation !== workspaceGeneration.current) return;
       setSaveMessage("取り込み時の原文に戻しました");
-      setProviderTranslationResult(null);
-      setProviderTranslationBatchResult(null);
       setProviderTranslationMessage("原文を戻しました。必要に応じて再実行してください");
-      setProviderTranslationBatchMessage("原文を戻しました。必要に応じて再実行してください");
-      setProviderBatchSaveMessage("まとめて保存は未実行です");
-      setSavedProviderBatchResultKey(null);
-      setFailedProviderBatchSaveIds(new Set());
     } catch (error) {
+      if (generation !== workspaceGeneration.current) return;
       setSaveMessage(localizedErrorMessage(language, error, "原文を戻せませんでした"));
     } finally {
-      saveRequestInFlightRef.current = false;
-      setIsSaving(false);
+      if (generation === workspaceGeneration.current) {
+        saveRequestInFlightRef.current = false;
+        setIsSaving(false);
+      }
     }
   };
 
@@ -1152,13 +1190,17 @@ export function SegmentWorkspaceScreen({
       return;
     }
 
+    const generation = ++previewGeneration.current;
+    const workspace = workspaceGeneration.current;
     setIsLoadingProviderTranslation(true);
     const qaRequest = ++qaExecutionSequenceRef.current;
     setExecutionQa(null);
     setProviderTranslationMessage("AI翻訳を実行中");
 
     try {
+      const versions = previewVersions([selectedRow]);
       const response = await providerTranslationPreview(coreConnection, {
+        versions,
         qaConfig,
         projectPath: coreConnection.projectPath,
         segmentIds: [selectedRow.segmentId],
@@ -1170,24 +1212,23 @@ export function SegmentWorkspaceScreen({
         includeUnconfirmedContext: false,
         temperature
       });
-      setProviderTranslationResult(response);
+      if (generation !== previewGeneration.current) return;
+      setProviderTranslationResult({ ...response, versions });
       setPreviewEffort(requestedEffort);
       if (qaRequest === qaExecutionSequenceRef.current) setExecutionQa(response.qa ?? null);
       setProviderTranslationBatchResult(null);
       setProviderTranslationBatchMessage("個別プレビューを実行しました");
       setProviderBatchSaveMessage("まとめて保存は未実行です");
-      setSavedProviderBatchResultKey(null);
-      setFailedProviderBatchSaveIds(new Set());
       setProviderTranslationMessage("結果を読み込みました。まだ保存していません");
       setProviderSaveMessage("結果はまだ保存されていません");
       setSavedProviderResultKey(null);
     } catch (error) {
-      setProviderTranslationResult(null);
+      if (generation !== previewGeneration.current) return;
       setProviderTranslationMessage(providerPreviewErrorMessage(language, error, "AI翻訳でエラーが発生しました", providerPreviewSettings.reasoningEffort));
       setProviderSaveMessage("翻訳結果は未保存です");
       setSavedProviderResultKey(null);
     } finally {
-      setIsLoadingProviderTranslation(false);
+      if (workspace === workspaceGeneration.current) setIsLoadingProviderTranslation(false);
     }
   };
 
@@ -1244,13 +1285,17 @@ export function SegmentWorkspaceScreen({
       return;
     }
 
+    const generation = ++previewGeneration.current;
+    const workspace = workspaceGeneration.current;
     setIsLoadingProviderTranslationBatch(true);
     const qaRequest = ++qaExecutionSequenceRef.current;
     setExecutionQa(null);
     setProviderTranslationBatchMessage("選択範囲のAI翻訳を実行中");
 
     try {
+      const versions = previewVersions(displayRows.filter(row => row.segmentId && selectedVisibleSegmentIds.includes(row.segmentId)));
       const response = await previewTranslationProviderBatch(coreConnection, {
+        versions,
         qaConfig,
         projectPath,
         segmentIds: selectedVisibleSegmentIds,
@@ -1266,26 +1311,27 @@ export function SegmentWorkspaceScreen({
         includeUnconfirmedContext: false,
         temperature
       });
-      setProviderTranslationBatchResult(response);
+      if (generation !== previewGeneration.current) return;
+      setProviderTranslationBatchResult({ ...response, versions, conflicts: new Set(), saveFailed: false });
       setPreviewEffort(requestedEffort);
       if (qaRequest === qaExecutionSequenceRef.current) setExecutionQa(response.qa ?? null);
       setProviderTranslationBatchMessage("まとめて結果を読み込みました。まだ保存していません");
       setProviderBatchSaveMessage("プレビュー結果はまだ保存されていません");
-      setSavedProviderBatchResultKey(null);
-      setFailedProviderBatchSaveIds(new Set());
       setProviderTranslationResult(null);
       setProviderTranslationMessage("まとめてプレビューを実行しました");
       setProviderSaveMessage("翻訳結果は未保存です");
       setSavedProviderResultKey(null);
     } catch (error) {
-      setProviderTranslationBatchResult(null);
+      if (generation !== previewGeneration.current) return;
       setProviderTranslationBatchMessage(providerPreviewErrorMessage(language, error, "まとめてAI翻訳でエラーが発生しました", providerPreviewSettings.reasoningEffort));
     } finally {
-      setIsLoadingProviderTranslationBatch(false);
+      if (workspace === workspaceGeneration.current) setIsLoadingProviderTranslationBatch(false);
     }
   };
 
   const saveProviderTranslationResult = async () => {
+    if (saveRequestInFlightRef.current || providerBusy || guardDraft()) return;
+    const generation = workspaceGeneration.current;
     const projectPath = coreConnection.projectPath.trim();
     const primarySegmentId = providerTranslationResult?.segmentOrder[0];
     const primaryResult = primarySegmentId ? providerTranslationResult?.translationsBySegmentId[primarySegmentId] : null;
@@ -1306,6 +1352,12 @@ export function SegmentWorkspaceScreen({
       return;
     }
 
+    const versions = providerTranslationResult?.versions;
+    if (!versions || !matchesVersions(selectedRow, versions)) {
+      setProviderSaveMessage(t("segments.translation.stalePreview"));
+      return;
+    }
+    saveRequestInFlightRef.current = true;
     setIsSavingProviderTranslation(true);
     setProviderSaveMessage("保存中...");
 
@@ -1313,10 +1365,15 @@ export function SegmentWorkspaceScreen({
       const response = await updateTranslation(coreConnection, {
         projectPath,
         segmentId: primarySegmentId,
+        expectedRevision: versions.translations[primarySegmentId],
+        expectedInputRevision: versions.inputs[primarySegmentId],
+        resolveUnknownRunId: providerTranslationResult?.unknownRunId,
         translatedText,
         translationStatus: "machine_translated"
       });
 
+      if (generation !== workspaceGeneration.current) return;
+      if (providerTranslationResult?.unknownRunId) recovery.reload();
       onDisplayChange((current) => ({
         ...current,
         rows: current.rows.map((row) =>
@@ -1325,6 +1382,7 @@ export function SegmentWorkspaceScreen({
                 ...row,
                 translation: response.translation.translatedText ?? "-",
                 translationStatus: response.translation.translationStatus,
+                translationRevision: response.translation.translationRevision,
                 status: coreStatusToWorkStatus(row.mappingStatus ?? "raw_imported", response.translation.translationStatus)
               }
             : row
@@ -1334,20 +1392,33 @@ export function SegmentWorkspaceScreen({
       try {
         await onLoadCoreSegments(undefined, undefined, coreSegmentFilters);
       } catch {
+        if (generation !== workspaceGeneration.current) return;
         setProviderSaveMessage("翻訳結果を保存しました。セグメント一覧の再読込は手動で確認してください");
         setSavedProviderResultKey(providerResultKey(projectPath, primarySegmentId, translatedText));
         return;
       }
+      if (generation !== workspaceGeneration.current) return;
       setSavedProviderResultKey(providerResultKey(projectPath, primarySegmentId, translatedText));
       setProviderSaveMessage("翻訳結果を保存しました。一覧も更新済みです");
     } catch (error) {
-      setProviderSaveMessage(localizedErrorMessage(language, error, "翻訳結果の保存に失敗しました"));
+      if (generation !== workspaceGeneration.current) return;
+      if (error instanceof Error && "code" in error && error.code === "progress_changed") {
+        recovery.reload();
+        setProviderSaveMessage(t("segments.recovery.changed"));
+      } else {
+        setProviderSaveMessage(localizedErrorMessage(language, error, "翻訳結果の保存に失敗しました"));
+      }
     } finally {
-      setIsSavingProviderTranslation(false);
+      if (generation === workspaceGeneration.current) {
+        saveRequestInFlightRef.current = false;
+        setIsSavingProviderTranslation(false);
+      }
     }
   };
 
   const saveProviderTranslationBatchResult = async () => {
+    if (saveRequestInFlightRef.current || !canSaveProviderTranslationBatch || guardDraft()) return;
+    const generation = workspaceGeneration.current;
     const projectPath = coreConnection.projectPath.trim();
     const batchResult = providerTranslationBatchResult;
 
@@ -1361,89 +1432,96 @@ export function SegmentWorkspaceScreen({
       return;
     }
 
-    if (!selectedBatchMatchesPreview) {
-      setProviderBatchSaveMessage("選択が変わったため保存できません。同じ行を選び直すか、再プレビューしてください");
-      return;
-    }
-
+    const { versions } = batchResult;
+    if (!batchResult.translations.every(row => Object.hasOwn(versions.inputs, row.segmentId))) return;
+    saveRequestInFlightRef.current = true;
     setIsSavingProviderTranslationBatch(true);
     setProviderBatchSaveMessage("まとめて保存中...");
 
     const successes: CoreProviderTranslationBatchResponse["translations"] = [];
     const failures: CoreProviderTranslationBatchResponse["translations"] = [];
 
-    for (const preview of batchResult.translations) {
-      try {
-        await updateTranslation(coreConnection, {
-          projectPath,
-          segmentId: preview.segmentId,
-          translatedText: preview.translatedText,
-          translationStatus: "machine_translated"
-        });
-        successes.push(preview);
-      } catch {
-        failures.push(preview);
+    const savedRevisions = new Map<string, number>();
+    const conflicts = new Set(batchResult.conflicts);
+    try {
+      for (const preview of batchResult.translations) {
+        if (conflicts.has(preview.segmentId)) {
+          failures.push(preview);
+          continue;
+        }
+        try {
+          const result = await updateTranslation(coreConnection, {
+            expectedRevision: versions.translations[preview.segmentId],
+            expectedInputRevision: versions.inputs[preview.segmentId],
+            projectPath,
+            segmentId: preview.segmentId,
+            translatedText: preview.translatedText,
+            translationStatus: "machine_translated"
+          });
+          savedRevisions.set(preview.segmentId, result.translation.translationRevision ?? 0);
+          successes.push(preview);
+        } catch (error) {
+          if (isTranslationConflict(error)) conflicts.add(preview.segmentId);
+          failures.push(preview);
+        }
+        if (generation !== workspaceGeneration.current) return;
       }
-    }
 
-    if (successes.length > 0) {
-      const savedById = new Map(successes.map((preview) => [preview.segmentId, preview.translatedText]));
-      onDisplayChange((current) => ({
-        ...current,
-        rows: current.rows.map((row) => {
-          const translatedText = row.segmentId ? savedById.get(row.segmentId) : undefined;
+      if (successes.length > 0) {
+        const savedById = new Map(successes.map((preview) => [preview.segmentId, preview.translatedText]));
+        onDisplayChange((current) => ({
+          ...current,
+          rows: current.rows.map((row) => {
+            const translatedText = row.segmentId ? savedById.get(row.segmentId) : undefined;
 
-          if (translatedText === undefined) {
-            return row;
-          }
+            if (translatedText === undefined) {
+              return row;
+            }
 
-          return {
-            ...row,
-            translation: translatedText,
-            translationStatus: "machine_translated",
-            status: coreStatusToWorkStatus(row.mappingStatus ?? "raw_imported", "machine_translated")
-          };
-        }),
-        loadMessage: `${successes.length}件のプレビュー結果を保存しました`
-      }));
-    }
+            return {
+              ...row,
+              translation: translatedText,
+              translationRevision: savedRevisions.get(row.segmentId!),
+              translationStatus: "machine_translated",
+              status: coreStatusToWorkStatus(row.mappingStatus ?? "raw_imported", "machine_translated")
+            };
+          }),
+          loadMessage: `${successes.length}件のプレビュー結果を保存しました`
+        }));
+      }
 
-    if (failures.length === 0) {
-      setProviderTranslationBatchResult(null);
-      setFailedProviderBatchSaveIds(new Set());
-      setSavedProviderBatchResultKey(providerBatchResultKey(projectPath, batchResult));
-      setProviderTranslationBatchMessage(`${successes.length}件のプレビュー結果を保存しました`);
-      setProviderBatchSaveMessage(`${successes.length}件を保存しました。一覧を更新済みです`);
+      const failedIds = new Set(failures.map(row => row.segmentId));
+      if (failures.length === 0) {
+        setProviderTranslationBatchResult(null);
+        setProviderTranslationBatchMessage(`${successes.length}件のプレビュー結果を保存しました`);
+        setProviderBatchSaveMessage(`${successes.length}件を保存しました。一覧を更新済みです`);
+      } else {
+        // Never rebase an unsaved translation onto the latest row revision.
+        const remaining = batchResult.segmentOrder.filter(id => failedIds.has(id));
+        setProviderTranslationBatchResult({
+          ...batchResult,
+          segmentOrder: remaining,
+          translations: failures,
+          conflicts,
+          saveFailed: true
+        });
+        setSelectedSegmentIds(new Set(remaining.filter(id => !conflicts.has(id))));
+        setProviderTranslationBatchMessage(`${successes.length}件を保存、${failures.length}件は未保存です`);
+        setProviderBatchSaveMessage(`${successes.length}件を保存しました。${failures.length}件は失敗したため、未保存プレビューとして残しています`);
+      }
       try {
         await onLoadCoreSegments(undefined, undefined, coreSegmentFilters);
       } catch {
-        setProviderBatchSaveMessage(`${successes.length}件を保存しました。一覧の再読込は手動で確認してください`);
-      } finally {
+        if (generation !== workspaceGeneration.current) return;
+        setProviderBatchSaveMessage(failures.length
+          ? `${successes.length}件を保存しました。${failures.length}件は未保存です。一覧の再読込は手動で確認してください`
+          : `${successes.length}件を保存しました。一覧の再読込は手動で確認してください`);
+      }
+    } finally {
+      if (generation === workspaceGeneration.current) {
+        saveRequestInFlightRef.current = false;
         setIsSavingProviderTranslationBatch(false);
       }
-      return;
-    }
-
-    const failedIds = new Set(failures.map((preview) => preview.segmentId));
-    setProviderTranslationBatchResult({
-      ...batchResult,
-      segmentOrder: failures.map((preview) => preview.segmentId),
-      translations: failures
-    });
-    setSelectedSegmentIds(failedIds);
-    setFailedProviderBatchSaveIds(failedIds);
-    setSavedProviderBatchResultKey(null);
-    setProviderTranslationBatchMessage(`${successes.length}件を保存、${failures.length}件は未保存です`);
-    setProviderBatchSaveMessage(`${successes.length}件を保存しました。${failures.length}件は失敗したため、未保存プレビューとして残しています`);
-
-    try {
-      await onLoadCoreSegments(undefined, undefined, coreSegmentFilters);
-    } catch {
-      setProviderBatchSaveMessage(
-        `${successes.length}件を保存しました。${failures.length}件は未保存です。一覧の再読込は手動で確認してください`
-      );
-    } finally {
-      setIsSavingProviderTranslationBatch(false);
     }
   };
 
@@ -1534,7 +1612,7 @@ export function SegmentWorkspaceScreen({
   };
 
   const selectRow = (row: SegmentRow) => {
-    if (saveRequestInFlightRef.current) return;
+    if (saveRequestInFlightRef.current || guardDraft()) return;
     setSaveMessage(display.dataSource === "core" ? "未保存" : "プロジェクトデータ表示時のみ保存できます");
     onDisplayChange((current) => ({
       ...current,
@@ -1550,6 +1628,7 @@ export function SegmentWorkspaceScreen({
 
     const segmentId = row.segmentId;
 
+    setRunRetry(null);
     setSelectedSegmentIds((current) => {
       const next = new Set(current);
       const anchorIndex = selectionAnchorSegmentId ? visibleSegmentIds.indexOf(selectionAnchorSegmentId) : -1;
@@ -1584,6 +1663,7 @@ export function SegmentWorkspaceScreen({
       return;
     }
 
+    setRunRetry(null);
     setSelectedSegmentIds((current) => {
       const next = new Set(current);
       const allSelected = visibleSegmentIds.every((segmentId) => next.has(segmentId));
@@ -1600,8 +1680,9 @@ export function SegmentWorkspaceScreen({
     });
   };
 
-  const clearRowSelection = () => {
-    if (saveRequestInFlightRef.current) return;
+  const clearRowSelection = (explicit: boolean) => {
+    if (saveRequestInFlightRef.current || selectionDisabled) return;
+    if (explicit) setRunRetry(null);
     setSelectedSegmentIds(new Set());
     setSelectionAnchorSegmentId(null);
     setReorderMessage("並べ替え対象は未選択です");
@@ -1628,11 +1709,10 @@ export function SegmentWorkspaceScreen({
     setProviderTranslationBatchResult(null);
     setProviderTranslationBatchMessage("プレビューを破棄しました");
     setProviderBatchSaveMessage("まとめて保存は未実行です");
-    setSavedProviderBatchResultKey(null);
-    setFailedProviderBatchSaveIds(new Set());
   };
 
   const moveSelectedRows = async (action: "move_up" | "move_down") => {
+    if (saveRequestInFlightRef.current || guardDraft()) return;
     if (!currentProjectPath || !isProjectOpen) {
       setReorderMessage("Dashboardでプロジェクトを開いてから並べ替えてください");
       return;
@@ -1680,6 +1760,7 @@ export function SegmentWorkspaceScreen({
         limit: display.limit,
         offset: display.offset
       });
+      setRunRetry(null);
       setSelectedSegmentIds(nextSelectedIds);
       setReorderMessage(nextSelectedIds.size > 0 ? `${nextSelectedIds.size}件選択中（表示中のみ）` : "並べ替え対象は未選択です");
       setContextPreview(null);
@@ -1690,12 +1771,7 @@ export function SegmentWorkspaceScreen({
       setRunPlanMessage("順序を変更しました。必要に応じて分割計画を作成してください");
       setTranslationRunMessage("翻訳条件が変更されています。翻訳計画を再作成してください。");
       setProviderTranslationResult(null);
-      setProviderTranslationBatchResult(null);
       setProviderTranslationMessage("順序を変更しました。必要に応じて再実行してください");
-      setProviderTranslationBatchMessage("順序を変更しました。必要に応じて再実行してください");
-      setProviderBatchSaveMessage("まとめて保存は未実行です");
-      setSavedProviderBatchResultKey(null);
-      setFailedProviderBatchSaveIds(new Set());
     } catch (error) {
       setReorderMessage(localizedErrorMessage(language, error, "並べ替えでエラーが発生しました"));
     } finally {
@@ -1830,7 +1906,8 @@ export function SegmentWorkspaceScreen({
 
     if (!target) {
       setRunPlanMessage(
-        runPlanTargetMode === "untranslated"
+        runPlanTargetMode === "recovery" ? t("segments.recovery.title")
+          : runPlanTargetMode === "untranslated"
           ? "未翻訳行を対象にできます"
           : runPlanTargetMode === "filtered"
           ? "現在のフィルターに一致する全件を対象にできます"
@@ -1875,6 +1952,11 @@ export function SegmentWorkspaceScreen({
       });
       if (!isCurrentRequest()) return;
       const plannedSegmentIds = segmentIdsFromRunPlan(response);
+      if (runPlanTargetMode === "recovery" && plannedSegmentIds.length) {
+        const eligible = await recovery.stillEligible(plannedSegmentIds);
+        if (!isCurrentRequest()) return;
+        if (!eligible) throw new Error(t("segments.recovery.changed"));
+      }
       const visiblePlannedSegmentIds = plannedSegmentIds.filter((segmentId) => visibleSegmentIds.includes(segmentId));
       const hiddenPlannedCount = Math.max(0, plannedSegmentIds.length - visiblePlannedSegmentIds.length);
       const willChangeSelection = !sameSegmentIdSet(selectedVisibleSegmentIds, visiblePlannedSegmentIds);
@@ -1886,7 +1968,7 @@ export function SegmentWorkspaceScreen({
       setRunPlanPreview(response);
       setRunPlanExecuteSegmentIds(plannedSegmentIds);
       setTranslationRunResult(null);
-      setTranslationRunRetryKey(null);
+      setRunRetry(null);
       setTranslationRunProgress(null);
       setTranslationRunMessage(
         response.runPlan.totalTargetSegments > 0
@@ -1907,7 +1989,7 @@ export function SegmentWorkspaceScreen({
       acceptedRunPlanKeyRef.current = null;
       setRunPlanExecuteSegmentIds([]);
       setTranslationRunResult(null);
-      setTranslationRunRetryKey(null);
+      setRunRetry(null);
       setTranslationRunProgress(null);
       setTranslationRunMessage("実行前に翻訳計画を作成してください");
       setRunPlanMessage(localizedErrorMessage(language, error, "分割計画を作成できませんでした"));
@@ -1940,14 +2022,14 @@ export function SegmentWorkspaceScreen({
   };
 
   const retryFailedTranslationRun = async (confirmedExternalOrigin?: string) => {
-    const failedBatches = translationRunResult?.batchResults.filter((batch) => batch.status === "failed") ?? [];
+    const failedBatches = retryableBatches(translationRunResult);
 
     if (failedTranslationRunSegmentIds.length === 0 || failedBatches.length === 0) {
       setTranslationRunMessage("再実行できる失敗batchはありません");
       return;
     }
 
-    if (isTranslationRunRetryStale) {
+    if (isTranslationRunRetryStale || !runRetry || failedTranslationRunSegmentIds.some(id => !runRetry.failed.has(id))) {
       setTranslationRunMessage("翻訳条件が変更されています。翻訳計画を再作成してください。");
       return;
     }
@@ -2021,6 +2103,15 @@ export function SegmentWorkspaceScreen({
       return;
     }
 
+    const continuing = action === "retry" ? runRetry?.runId
+      : runPlanTargetMode === "recovery" ? recovery.runId : undefined;
+    if (action === "retry" && !continuing) return;
+    if (!continuing && (!runPlanPreview?.revisions || !runPlanPreview.inputRevisions)) {
+      setTranslationRunMessage(t("segments.recovery.changed"));
+      return;
+    }
+    const runId = continuing ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
     const runProvider = translationProviderConfig(providerPreviewSettings, confirmedExternalOrigin);
     setRunEffort(requestedEffort);
     const run = { stopRequested: false, detached: false };
@@ -2029,7 +2120,7 @@ export function SegmentWorkspaceScreen({
     setIsTranslationRunStopRequested(false);
     if (action === "execute") {
       setTranslationRunResult(null);
-      setTranslationRunRetryKey(null);
+      setRunRetry(null);
     }
     setTranslationRunMessage(action === "retry" ? "失敗分を再実行中" : "まとめて翻訳を実行中");
 
@@ -2042,6 +2133,7 @@ export function SegmentWorkspaceScreen({
     setExecutionQa(combineExecutionQa(intendedQaIds, requestQaReports, attemptedQaIds, DEFAULT_QA_RULES, qaConfig));
     let aggregateProviderCalled = false;
     let aggregatePersisted = false;
+    let progressPersisted = false;
     let rowRefreshFailed = false;
     let stoppedSummary: TranslationRunStopSummary | null = null;
     let configurationRejected = false;
@@ -2070,6 +2162,12 @@ export function SegmentWorkspaceScreen({
 
         try {
           const response = await executeTranslationRun(coreConnection, {
+            progress: {
+              runId,
+              ...(index === 0 && !continuing && {
+                targets: runPlanPreview?.revisions, inputTargets: runPlanPreview?.inputRevisions
+              })
+            },
             qaConfig,
             projectPath,
             target: {
@@ -2098,12 +2196,15 @@ export function SegmentWorkspaceScreen({
           aggregateProviderCalled = aggregateProviderCalled || response.trace.providerCalled;
           if (response.qa) requestQaReports.push(response.qa);
           aggregatePersisted = aggregatePersisted || response.trace.persisted;
+          progressPersisted ||= response.trace.persistedRunMetadata;
           batchResult = normalizeTranslationRunBatchResult(response, batch);
         } catch (error) {
           batchResult = failedTranslationRunBatchResult(language, batch, error);
+          // A rejected request supplies no confirmed per-row outcome. Even the
+          // initial checkpoint might not exist, so don't submit later batches.
+          run.stopRequested = true;
           if (runProvider.reasoningEffort && error instanceof CoreClientError && error.code === "validation_error") {
             configurationRejected = true;
-            run.stopRequested = true;
           }
         }
 
@@ -2113,6 +2214,7 @@ export function SegmentWorkspaceScreen({
             error: { ...batchResult.error, message: `${batchResult.error.message} ${t("apiSettings.effort.retryHint")}` }
           };
         }
+        if (needsProgressCheck(batchResult)) run.stopRequested = true;
         completedBatchResults.push(batchResult);
 
         if (run.detached) {
@@ -2127,12 +2229,12 @@ export function SegmentWorkspaceScreen({
           translationProfile,
           targetMode: runPlanPreview?.trace.targetMode ?? "segmentIds",
           providerCalled: aggregateProviderCalled,
-          persisted: aggregatePersisted
+          persisted: aggregatePersisted,
+          persistedRunMetadata: progressPersisted
         });
 
         setTranslationRunResult(aggregateResponse);
         if (qaRequest === qaExecutionSequenceRef.current) setExecutionQa(combineExecutionQa(intendedQaIds, requestQaReports, attemptedQaIds, DEFAULT_QA_RULES, qaConfig));
-        setTranslationRunRetryKey(translationRunSettingsKey);
         setTranslationRunProgress({
           action,
           currentBatchIndex: batch.batchIndex,
@@ -2178,11 +2280,14 @@ export function SegmentWorkspaceScreen({
         translationProfile,
         targetMode: runPlanPreview?.trace.targetMode ?? "segmentIds",
         providerCalled: aggregateProviderCalled,
-        persisted: aggregatePersisted
+        persisted: aggregatePersisted,
+        persistedRunMetadata: progressPersisted
       });
 
       const didStop = Boolean(stoppedSummary);
-      const finalTranslationRunMessage = configurationRejected
+      const finalTranslationRunMessage = completedBatchResults.some(needsProgressCheck)
+        ? t("segments.recovery.checkProgress")
+        : configurationRejected
         ? t("apiSettings.effort.rejected", { remaining: batches.length - completedBatchResults.length })
         : stoppedSummary
         ? translationRunStoppedSummary(language, stoppedSummary)
@@ -2191,7 +2296,15 @@ export function SegmentWorkspaceScreen({
         : translationRunSavedSummary(language, finalResponse.runSummary.savedSegments, rowRefreshFailed);
 
       setTranslationRunResult(finalResponse);
-      setTranslationRunRetryKey(translationRunSettingsKey);
+      const failed = new Map<string, RetryTarget>();
+      for (const id of failedSegmentIdsFromTranslationRun(finalResponse)) {
+        const previous = action === "retry" ? runRetry?.failed.get(id) : undefined;
+        const inputRevision = previous?.inputRevision ?? runPlanPreview?.inputRevisions[id];
+        if (inputRevision !== undefined) {
+          failed.set(id, { inputRevision, displayOrder: previous?.displayOrder ?? rowNumberBySegmentId.get(id) });
+        }
+      }
+      setRunRetry(failed.size ? { runId, settingsKey: translationRunSettingsKey, failed } : null);
       setProviderTranslationResult(null);
       setProviderTranslationBatchResult(null);
       setProviderTranslationBatchMessage(
@@ -2208,8 +2321,6 @@ export function SegmentWorkspaceScreen({
           ? "再実行の成功分はCore側で保存されました"
           : "まとめて翻訳はCore側で保存されました"
       );
-      setSavedProviderBatchResultKey(null);
-      setFailedProviderBatchSaveIds(new Set());
       setProviderTranslationMessage(didStop ? "まとめて翻訳を停止しました" : action === "retry" ? "失敗分を再実行しました" : "まとめて翻訳を実行しました");
       setProviderSaveMessage("翻訳結果は未保存です");
       setSavedProviderResultKey(null);
@@ -2268,7 +2379,7 @@ export function SegmentWorkspaceScreen({
     setRunPlanPreview(null);
     setRunPlanExecuteSegmentIds([]);
     setTranslationRunResult(null);
-    setTranslationRunRetryKey(null);
+    setRunRetry(null);
     setTranslationRunProgress(null);
     setRunPlanMessage(t("segments.filter.planCleared"));
     setTranslationRunMessage(t("segments.filter.planCleared"));
@@ -2313,7 +2424,7 @@ export function SegmentWorkspaceScreen({
   const loadSegmentPage = async (nextOffset: number) => {
     if (saveRequestInFlightRef.current) return;
     const boundedOffset = Math.max(0, nextOffset);
-    clearRowSelection();
+    clearRowSelection(false);
     await loadSegmentList(boundedOffset);
   };
 
@@ -2354,8 +2465,15 @@ export function SegmentWorkspaceScreen({
     execute: { enabled: canExecuteTranslationRun, send: executeCurrentTranslationRun },
     retry: { enabled: canRetryFailedTranslationRun, send: retryFailedTranslationRun }
   };
-  const requestTranslation = (action: ProviderAction) => {
+  const hasUnsavedPreview = Boolean(providerTranslationBatchResult || (providerTranslationResult && !savedProviderResultKey));
+  const requestTranslation = (action: ProviderAction, replace = false) => {
+    if (saveRequestInFlightRef.current || providerBusy) return;
+    if ((action === "execute" || action === "retry") && guardDraft()) return;
     if (!destination.origin || !providerActions[action].enabled) return;
+    if (hasUnsavedPreview && !replace) {
+      setReplacement({ action });
+      return;
+    }
     if (destination.external) {
       setPendingSend({ action, origin: destination.origin });
     } else {
@@ -2366,6 +2484,37 @@ export function SegmentWorkspaceScreen({
   return (
     <>
       <ConfirmDialog
+        open={discardEdit && Boolean(edit)}
+        title={t("segments.detail.discard")}
+        body={t("segments.detail.discardBody")}
+        cancelLabel={t("segments.external.cancel")}
+        confirmLabel={t("segments.detail.discard")}
+        onCancel={() => setDiscardEdit(false)}
+        onConfirm={() => {
+          setDiscardEdit(false);
+          setEdit(null);
+          setSaveMessage("未保存");
+        }}
+      />
+      <ConfirmDialog
+        open={replacement !== null}
+        title={t("segments.translation.replacePreview")}
+        body={t("segments.translation.replaceBody")}
+        cancelLabel={t("segments.external.cancel")}
+        confirmLabel={t("segments.translation.discardPreview")}
+        onCancel={() => setReplacement(null)}
+        onConfirm={() => {
+          setReplacement(null);
+          if (!replacement || saveRequestInFlightRef.current) return;
+          if ("profile" in replacement) {
+            setProviderTranslationResult(null);
+            setTranslationProfile(replacement.profile);
+          } else {
+            requestTranslation(replacement.action, true);
+          }
+        }}
+      />
+      <ConfirmDialog
         open={pendingSend !== null}
         title={t("segments.external.title")}
         body={t("segments.external.body", { origin: pendingSend?.origin ?? "" })}
@@ -2375,6 +2524,7 @@ export function SegmentWorkspaceScreen({
         onConfirm={() => {
           setPendingSend(null);
           if (!pendingSend || !destination.external || pendingSend.origin !== destination.origin) return;
+          if (saveRequestInFlightRef.current || ((pendingSend.action === "execute" || pendingSend.action === "retry") && guardDraft())) return;
           const action = providerActions[pendingSend.action];
           if (action.enabled) void action.send(pendingSend.origin);
         }}
@@ -2384,7 +2534,7 @@ export function SegmentWorkspaceScreen({
         copy={t("segments.copy")}
         actions={
           <>
-            <button disabled={isLoading || isSaving} onClick={loadCoreSegments} type="button">
+            <button disabled={isLoading || navigationLocked} onClick={loadCoreSegments} type="button">
               {t("segments.action.reload")}
             </button>
             <button
@@ -2425,7 +2575,7 @@ export function SegmentWorkspaceScreen({
         <label>
           {t("segments.filter.chapter")}
           <select
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             onChange={(event) => {
               const value = event.target.value as SegmentValueFilter;
               setSegmentChapterFilter(value);
@@ -2441,7 +2591,7 @@ export function SegmentWorkspaceScreen({
         <label>
           {t("segments.filter.scene")}
           <select
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             onChange={(event) => {
               const value = event.target.value as SegmentValueFilter;
               setSegmentSceneFilter(value);
@@ -2457,7 +2607,7 @@ export function SegmentWorkspaceScreen({
         <label>
           {t("segments.filter.speaker")}
           <select
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             onChange={(event) => {
               const value = event.target.value as SegmentValueFilter;
               setSegmentSpeakerFilter(value);
@@ -2473,7 +2623,7 @@ export function SegmentWorkspaceScreen({
         <label>
           {t("segments.filter.listener")}
           <select
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             onChange={(event) => {
               const value = event.target.value as SegmentValueFilter;
               setSegmentListenerFilter(value);
@@ -2489,7 +2639,7 @@ export function SegmentWorkspaceScreen({
         <label>
           {t("segments.filter.status")}
           <select
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             value={segmentStatusFilter}
             onChange={(event) => {
               const value = event.target.value as SegmentStatusFilter;
@@ -2509,7 +2659,7 @@ export function SegmentWorkspaceScreen({
         <label>
           {t("segments.filter.segmentType")}
           <select
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             onChange={(event) => {
               const value = event.target.value as SegmentTypeFilter;
               setSegmentTypeFilter(value);
@@ -2526,7 +2676,7 @@ export function SegmentWorkspaceScreen({
         <label>
           {t("segments.filter.format")}
           <select
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             onChange={(event) => {
               const value = event.target.value as SegmentFormatFilter;
               setSegmentFormatFilter(value);
@@ -2543,7 +2693,7 @@ export function SegmentWorkspaceScreen({
         <label className="segment-search-filter">
           {t("segments.filter.textSearch")}
           <input
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             maxLength={200}
             onChange={(event) => setSegmentTextSearchInput(event.target.value)}
             onKeyDown={(event) => {
@@ -2558,7 +2708,7 @@ export function SegmentWorkspaceScreen({
         </label>
         <button
           className="compact-secondary-button"
-          disabled={isSaving || isExecutingTranslationRun}
+          disabled={navigationLocked}
           onClick={() => void applySegmentTextSearch()}
           type="button"
         >
@@ -2568,7 +2718,7 @@ export function SegmentWorkspaceScreen({
           <button
             aria-label={t("segments.filter.clearSearchLabel")}
             className="compact-secondary-button"
-            disabled={isSaving || isExecutingTranslationRun}
+            disabled={navigationLocked}
             onClick={() => void clearSegmentTextSearch()}
             type="button"
           >
@@ -2656,7 +2806,7 @@ export function SegmentWorkspaceScreen({
           {selectedVisibleSegmentIds.length > 0 ? (
             <div className="selection-toolbar">
               <span className="selection-count">{t("segments.selection.visibleCount", { count: selectedVisibleSegmentIds.length })}</span>
-              <button disabled={isReordering || isSaving} onClick={clearRowSelection} type="button">
+              <button disabled={selectionDisabled} onClick={() => clearRowSelection(true)} type="button">
                 {t("segments.selection.clear")}
               </button>
               <button disabled={!canMoveSelectionUp} onClick={() => void moveSelectedRows("move_up")} type="button">
@@ -2705,7 +2855,7 @@ export function SegmentWorkspaceScreen({
               isSavingProviderTranslationBatch={isSavingProviderTranslationBatch}
               isSavingProviderTranslation={isSavingProviderTranslation}
               latestProviderUsage={latestProviderUsage}
-              providerBatchMessage={providerSettingsIssue ? providerSettingsIssue : providerTranslationBatchMessage}
+              providerBatchMessage={providerTranslationBatchResult ? providerTranslationBatchMessage : providerSettingsIssue ?? providerTranslationBatchMessage}
               providerBatchOrderSummary={providerBatchOrderSummary}
               providerBatchPreview={providerTranslationBatchResult}
               providerBatchSaveMessage={providerBatchSaveMessage}
@@ -2725,6 +2875,7 @@ export function SegmentWorkspaceScreen({
               runPlanIncludeReviewed={runPlanIncludeReviewed}
               runPlanMessage={localizedSegmentMessage(language, runPlanMessage)}
               runPlanPreview={runPlanPreview}
+              recoveryPanel={recovery.panel}
               runPlanTargetMode={runPlanTargetMode}
               canPreviewRunPlan={canPreviewRunPlan}
               isExecutingTranslationRun={isExecutingTranslationRun}
@@ -2743,36 +2894,47 @@ export function SegmentWorkspaceScreen({
               onRunPlanIncludeReviewedChange={setRunPlanIncludeReviewed}
               onRunPlanTargetModeChange={(mode) => {
                 setRunPlanTargetMode(mode);
-                if (mode === "errors") {
+                if (mode === "errors" || mode === "recovery") {
                   setRunPlanIncludeReviewed(false);
                   setRunPlanIncludeManualFixed(false);
                 }
               }}
               onRunPlanPreview={() => void runTranslationRunPlanPreview()}
-              onTranslationProfileChange={setTranslationProfile}
+              onTranslationProfileChange={profile => {
+                if (saveRequestInFlightRef.current) return;
+                if (hasUnsavedPreview) setReplacement({ profile });
+                else setTranslationProfile(profile);
+              }}
               onRunProviderTranslationBatch={() => requestTranslation("batch")}
               onRunProviderTranslation={() => requestTranslation("single")}
               onDiscardProviderTranslationBatch={discardProviderTranslationBatchPreview}
               onSaveProviderTranslationBatch={() => void saveProviderTranslationBatchResult()}
               onSaveProviderTranslation={() => void saveProviderTranslationResult()}
             />
+            {edit && (
+              <div className="inline-toolbar" role="status">
+                <span className="connection-unchecked small">{t("segments.detail.draftGuard", { no: edit.base.no })}</span>
+                {detailTab !== "edit" && (
+                  <button type="button" onClick={guardDraft}>{t("segments.detail.backToEdit")}</button>
+                )}
+              </div>
+            )}
             <DetailTabs activeTab={detailTab} onChange={setDetailTab} />
             <SegmentDetailPane
               activeSection={detailTab}
               detail={selectedDetail}
               metadataEditor={{
-                enabled: display.dataSource === "core" && Boolean(selectedRow?.segmentId) && isProjectOpen,
+                enabled: display.dataSource === "core" && Boolean(selectedRow?.segmentId) && isProjectOpen &&
+                  !isLoading && !isReordering && !isExecutingTranslationRun && !isSavingProviderTranslation && !isSavingProviderTranslationBatch,
                 segmentId: selectedRow?.segmentId,
-                sourceText: selectedRow?.source ?? "",
+                draft: editingRow?.draft ?? metadataDraft(selectedRow),
+                dirty: Boolean(editingRow),
+                onChange: changeDraft,
+                onDiscard: () => setDiscardEdit(true),
                 importedSourceText: selectedRow?.importedSource ?? selectedRow?.source ?? "",
                 hasSourceCorrection: Boolean(selectedRow?.hasSourceCorrection),
-                translatedText: selectedRow ? editableTranslationText(selectedRow) : "",
-                segmentType: selectedRow?.segmentType ?? "unknown",
-                speakerId: selectedRow?.speakerId ?? "",
-                listenerId: selectedRow?.listenerId ?? "",
-                mappingStatus: selectedRow?.mappingStatus ?? "raw_imported",
                 characterOptions,
-                isSaving,
+                isSaving: savingMetadata,
                 message: localizedSegmentMessage(language, saveMessage),
                 onSave: saveSelectedSegment,
                 onClearSourceCorrection: clearSelectedSourceCorrection
@@ -2880,6 +3042,7 @@ function ProviderPreviewPanel({
   runPlanIncludeReviewed,
   runPlanMessage,
   runPlanPreview,
+  recoveryPanel,
   runPlanTargetMode,
   canPreviewRunPlan,
   isExecutingTranslationRun,
@@ -2925,7 +3088,7 @@ function ProviderPreviewPanel({
   latestProviderUsage: CoreProviderTranslationUsage | null;
   providerBatchMessage: string;
   providerBatchOrderSummary: string;
-  providerBatchPreview: CoreProviderTranslationBatchResponse | null;
+  providerBatchPreview: BatchPreview | null;
   providerBatchSaveMessage: string;
   providerMessage: string;
   providerPreview: CoreProviderTranslationResponse | null;
@@ -2943,6 +3106,7 @@ function ProviderPreviewPanel({
   runPlanIncludeReviewed: boolean;
   runPlanMessage: string;
   runPlanPreview: CoreTranslationRunPlanPreviewResponse | null;
+  recoveryPanel: ReactNode;
   runPlanTargetMode: RunPlanTargetMode;
   canPreviewRunPlan: boolean;
   isExecutingTranslationRun: boolean;
@@ -3140,6 +3304,7 @@ function ProviderPreviewPanel({
             message={runPlanMessage}
             preview={runPlanPreview}
             selectedCount={selectedBatchCount}
+            recoveryPanel={recoveryPanel}
             targetMode={runPlanTargetMode}
             translationRunMessage={runEffort
               ? `${translationRunMessage} · ${t("apiSettings.effort.result", { effort: runEffort === "default" ? t("apiSettings.effort.default") : runEffort })}`
@@ -3385,6 +3550,7 @@ function LayerRoutingAuditPanel({
 
 function translationRunTargetHelpI18n(t: TranslateFn, targetMode: RunPlanTargetMode): string {
   const keys: Record<RunPlanTargetMode, I18nKey> = {
+    recovery: "segments.recovery.title",
     selected: "segments.batch.targetHelpSelected",
     range: "segments.batch.targetHelpRange",
     untranslated: "segments.batch.targetHelpUntranslated",
@@ -3402,6 +3568,7 @@ function translationRunTargetSummaryI18n(
 ): string {
   if (!preview) {
     const keys: Record<RunPlanTargetMode, I18nKey> = {
+      recovery: "segments.recovery.title",
       selected: "segments.batch.targetSummarySelectedBefore",
       range: "segments.batch.targetSummaryRangeBefore",
       untranslated: "segments.batch.targetSummaryUntranslatedBefore",
@@ -3412,6 +3579,7 @@ function translationRunTargetSummaryI18n(
   }
 
   const targetCount = formatNumber(preview.runPlan.totalTargetSegments);
+  if (targetMode === "recovery") return t("segments.recovery.count", { count: targetCount });
   const selected = formatNumber(selectedCount);
   if (targetMode === "untranslated") {
     return t("segments.batch.targetSummaryUntranslatedAfter", { count: targetCount, visible: selected });
@@ -3429,6 +3597,7 @@ function translationRunTargetSummaryI18n(
 }
 
 function TranslationRunPlanPanel({
+  recoveryPanel,
   batchSize,
   canRun,
   canExecute,
@@ -3470,6 +3639,7 @@ function TranslationRunPlanPanel({
   message: string;
   preview: CoreTranslationRunPlanPreviewResponse | null;
   selectedCount: number;
+  recoveryPanel: ReactNode;
   targetMode: RunPlanTargetMode;
   translationRunMessage: string;
   translationRunProgress: TranslationRunProgress | null;
@@ -3540,6 +3710,7 @@ function TranslationRunPlanPanel({
             <option value="range">{t("segments.batch.checkedRange")}</option>
             <option value="untranslated">{t("segments.batch.allUntranslated")}</option>
             <option value="errors">{t("segments.batch.errorRows")}</option>
+            <option value="recovery">{t("segments.recovery.title")}</option>
             <option value="filtered">{t("segments.batch.filteredRows")}</option>
           </select>
         </label>
@@ -3559,7 +3730,7 @@ function TranslationRunPlanPanel({
         <label className="checkbox-label compact-checkbox-label">
           <input
             checked={includeReviewed}
-            disabled={isExecuting || targetMode === "errors"}
+            disabled={isExecuting || targetMode === "errors" || targetMode === "recovery"}
             onChange={(event) => onIncludeReviewedChange(event.target.checked)}
             type="checkbox"
           />
@@ -3568,18 +3739,20 @@ function TranslationRunPlanPanel({
         <label className="checkbox-label compact-checkbox-label">
           <input
             checked={includeManualFixed}
-            disabled={isExecuting || targetMode === "errors"}
+            disabled={isExecuting || targetMode === "errors" || targetMode === "recovery"}
             onChange={(event) => onIncludeManualFixedChange(event.target.checked)}
             type="checkbox"
           />
           {t("segments.batch.includeManualFixed")}
         </label>
       </div>
-      <p className="muted small">{targetHelp}</p>
+      {recoveryPanel}
+      {targetMode !== "recovery" && <p className="muted small">{targetHelp}</p>}
       <div className="context-preview-status">
         <span className={`preview-status-pill ${preview ? "preview-status-ready" : ""}`}>{message}</span>
         <span className="muted small">
-          {targetMode === "untranslated"
+          {targetMode === "recovery" ? null
+            : targetMode === "untranslated"
             ? t("segments.batch.targetUntranslated")
             : targetMode === "errors"
             ? t("segments.batch.targetErrors")
@@ -3634,16 +3807,16 @@ function TranslationRunPlanPanel({
           <span className="muted small">{t("segments.batch.planBeforeRun")}</span>
         )}
       </div>
-      <p className="muted small">{targetSummary}</p>
+      {targetMode !== "recovery" || preview ? <p className="muted small">{targetSummary}</p> : null}
       <p className="muted small">{t("segments.batch.providerDataFlowNote")}</p>
       {preview && preview.runPlan.totalTargetSegments > selectedCount ? (
         <p className="muted small">
-          {targetMode === "untranslated" || targetMode === "errors" || targetMode === "filtered"
+          {targetMode === "untranslated" || targetMode === "errors" || targetMode === "recovery" || targetMode === "filtered"
             ? t("segments.batch.hiddenRowsIncluded", { count: formatNumber(hiddenTargetCount), visible: formatNumber(selectedCount) })
             : t("segments.batch.visibleRowsOnly")}
         </p>
       ) : null}
-      {!preview && targetMode !== "untranslated" && targetMode !== "errors" && targetMode !== "filtered" && selectedCount === 0 ? (
+      {!preview && (targetMode === "selected" || targetMode === "range") && selectedCount === 0 ? (
         <p className="muted small">{t("segments.batch.selectRowsHelp")}</p>
       ) : null}
       {preview ? (
@@ -3753,7 +3926,7 @@ function TranslationRunExecuteResultPanel({
   onRetry: () => void;
 }) {
   const { t } = useI18n();
-  const failedBatches = response.batchResults.filter((batch) => batch.status === "failed");
+  const failedBatches = retryableBatches(response);
   const completedBatchCount = response.runSummary.succeededBatches + response.runSummary.failedBatches;
   const retryTargetMessage =
     failedBatches.length === 1
@@ -3769,6 +3942,12 @@ function TranslationRunExecuteResultPanel({
 
   return (
     <div className="translation-run-result">
+      {response.batchResults.filter(needsProgressCheck).map(batch => (
+        <div key={batch.batchIndex} className="context-preview-warning" role="alert">
+          {displayOrderRangeLabel(batch)}　{t(batch.error?.code === "segment_conflict" || batch.error?.code === "progress_changed" || batch.error?.code === "translation_conflict"
+            ? "segments.recovery.changed" : "segments.recovery.notice")}
+        </div>
+      ))}
       <div className="provider-batch-summary">
         <div>
           <strong>{t("segments.batch.resultTitle")}</strong>
@@ -4169,7 +4348,7 @@ function ProviderBatchResultPanel({
   canSave: boolean;
   isSaving: boolean;
   orderSummary: string;
-  response: CoreProviderTranslationBatchResponse;
+  response: BatchPreview;
   saveMessage: string;
   selectedBatchMatchesPreview: boolean;
   onDiscard: () => void;
@@ -4217,6 +4396,9 @@ function ProviderBatchResultPanel({
             </button>
           </div>
           <span className={canSave ? "muted small" : "connection-unchecked"}>{localizedSegmentMessage(language, saveMessage)}</span>
+          {response.saveFailed && response.segmentOrder.length > response.conflicts.size && (
+            <span className="muted small">{t("segments.translation.retrySave", { count: response.segmentOrder.length - response.conflicts.size })}</span>
+          )}
           <span className="muted small">{t("segments.translation.savedStatusHelp")}</span>
         </div>
       </div>
@@ -4240,10 +4422,10 @@ function ProviderBatchResultPanel({
           ))}
         </div>
       ) : null}
-      {!selectedBatchMatchesPreview ? (
+      {!selectedBatchMatchesPreview && response.conflicts.size < response.segmentOrder.length ? (
         <div className="context-preview-warning context-preview-warning-subtle">
           <strong>{t("segments.translation.selectionChanged")}</strong>
-          <span>{t("segments.translation.reselectOrPreview")}</span>
+          <span>{t(response.conflicts.size ? "segments.translation.retrySelection" : "segments.translation.reselectOrPreview")}</span>
         </div>
       ) : null}
       <div className="provider-batch-results">
@@ -4265,7 +4447,9 @@ function ProviderBatchResultPanel({
             <div className="provider-result-card provider-result-card-batch" key={result.segmentId}>
               <div className="provider-result-head">
                 <strong>{formatSegmentLabel({ sourceText: result.sourceText }, index, displayLabels)}</strong>
-                <span className="preview-status-pill preview-status-warning">{t("segments.translation.unsaved")}</span>
+                <span className="preview-status-pill preview-status-warning">
+                  {t(response.conflicts.has(result.segmentId) ? "segments.translation.stalePreview" : "segments.translation.unsaved")}
+                </span>
               </div>
               <span className="muted small">{t("segments.translation.source")}</span>
               <p className="provider-source-preview">{result.sourceText}</p>
@@ -4340,9 +4524,13 @@ function ProviderPrimaryResultCard({
       <p className="provider-source-preview">{primaryResult.sourceText}</p>
       <span className="muted small">{t("segments.translation.result")}</span>
       <p className="provider-translation-output provider-translation-output-primary">{primaryResult.translatedText}</p>
+      {response.unknownRunId && !isSaved && (
+        <p className="context-preview-warning context-preview-warning-subtle">{t("segments.translation.resolveUnknownHint")}</p>
+      )}
       <div className="provider-save-actions">
         <button className="primary-button" disabled={!canSave} onClick={onSave} type="button">
-          {isSaving ? t("segments.detail.saving") : isSaved ? t("segments.batch.saved") : t("segments.translation.saveAiResult")}
+          {isSaving ? t("segments.detail.saving") : isSaved ? t("segments.batch.saved")
+            : response.unknownRunId ? t("segments.translation.saveAndResolve") : t("segments.translation.saveAiResult")}
         </button>
         <span className={isSaved ? "connection-connected" : "muted small"}>{localizedSegmentMessage(language, saveMessage)}</span>
         <span className="muted small">{t("segments.translation.savedStatusHelp")}</span>
@@ -4480,11 +4668,6 @@ function providerResultKey(projectPath: string, segmentId: string, translatedTex
   return `${projectPath}::${segmentId}::${translatedText}`;
 }
 
-function providerBatchResultKey(projectPath: string, response: CoreProviderTranslationBatchResponse): string {
-  const resultById = new Map(response.translations.map((result) => [result.segmentId, result.translatedText]));
-  return `${projectPath}::${response.segmentOrder.map((segmentId) => `${segmentId}:${resultById.get(segmentId) ?? ""}`).join("|")}`;
-}
-
 function sameSegmentIdSet(left: readonly string[], right: readonly string[]): boolean {
   if (left.length !== right.length) {
     return false;
@@ -4517,6 +4700,29 @@ function providerPreviewErrorMessage(language: string, error: unknown, fallback:
   }
 
   return localizedErrorMessage(language, error, fallback);
+}
+
+function metadataDraft(row?: SegmentRow): SegmentMetadataDraft {
+  return {
+    sourceText: row?.source ?? "",
+    translatedText: row ? editableTranslationText(row) : "",
+    segmentType: row?.segmentType ?? "unknown",
+    speakerId: row?.speakerId ?? "",
+    listenerId: row?.listenerId ?? "",
+    mappingStatus: row?.mappingStatus ?? "raw_imported"
+  };
+}
+
+function matchesVersions(row: SegmentRow, versions: PreviewVersions) {
+  return Boolean(row.segmentId && versions.inputs[row.segmentId] === (row.inputRevision ?? 0)
+    && versions.translations[row.segmentId] === (row.translationRevision ?? 0));
+}
+
+function previewVersions(rows: SegmentRow[]) {
+  return {
+    inputs: Object.fromEntries(rows.map(row => [row.segmentId!, row.inputRevision ?? 0])),
+    translations: Object.fromEntries(rows.map(row => [row.segmentId!, row.translationRevision ?? 0]))
+  };
 }
 
 function editableTranslationText(row: SegmentRow): string {
@@ -4564,6 +4770,11 @@ function ContextPreviewContent({ preview }: { preview: CoreContextPreviewRespons
 
   return (
     <div className="context-preview-content">
+      {preview.nameConflicts?.map((conflict, i) => (
+        <div key={i} className="context-preview-warning text-wrap-anywhere">
+          {t("qa.nameConflict", { source: conflict.source, target: conflict.target, glossary: conflict.glossaryTarget })}
+        </div>
+      ))}
       <PreviewSection defaultOpen title={`${t("segments.context.preview.selectedSource")} (${preview.selectedSegments.length})`}>
         {preview.selectedSegments.map((segment) => (
           <div className="context-preview-item" key={segment.segmentId}>
@@ -5034,6 +5245,7 @@ function translationStatusLabelForI18n(t: TranslateFn, status: NonNullable<Segme
     error: "segments.status.error"
   };
 
+  if (status === "unknown") return t("segments.recovery.uncertain");
   return isCoreTranslationStatus(status) ? t(keys[status]) : status;
 }
 
@@ -5183,7 +5395,16 @@ function localizedSegmentMessage(language: string, message: string): string {
   return localizeKnownErrorMessage(language === "en" ? "en" : "ja", localized);
 }
 
+function isTranslationConflict(error: unknown) {
+  return error instanceof Error && "code" in error && (error.code === "translation_conflict" || error.code === "segment_conflict");
+}
+
 function localizedErrorMessage(language: string, error: unknown, fallback: string): string {
+  if (isTranslationConflict(error)) {
+    return language === "en"
+      ? "The row changed elsewhere. Copy your input before reloading the row."
+      : "別の画面で行が変更されたため、上書きしませんでした。必要な入力をコピーしてから再読み込みしてください。";
+  }
   const message = error instanceof Error ? error.message : fallback;
   return localizedSegmentMessage(language, message);
 }
@@ -5323,9 +5544,9 @@ function failedTranslationRunBatchResult(
     status: "failed",
     savedSegmentIds: [],
     skippedSegmentIds: [],
-    failedSegmentIds: batch.segmentIds,
+    failedSegmentIds: [], // Only Core can confirm which rows failed and can be retried.
     error: {
-      code: error instanceof CoreClientError ? error.code : "run_execute_failed",
+      code: error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "run_execute_failed",
       message: localizedErrorMessage(language, error, "このbatchは保存されませんでした")
     }
   };
@@ -5339,7 +5560,8 @@ function aggregateTranslationRunResponse({
   translationProfile,
   targetMode,
   providerCalled,
-  persisted
+  persisted,
+  persistedRunMetadata
 }: {
   project: CoreTranslationRunExecuteResponse["project"] | CoreTranslationRunPlanPreviewResponse["project"] | undefined;
   batchResults: CoreTranslationRunExecuteBatchResult[];
@@ -5349,6 +5571,7 @@ function aggregateTranslationRunResponse({
   targetMode: CoreTranslationRunPlanPreviewResponse["trace"]["targetMode"];
   providerCalled: boolean;
   persisted: boolean;
+  persistedRunMetadata: boolean;
 }): CoreTranslationRunExecuteResponse {
   const savedSegments = batchResults.reduce((total, result) => total + result.savedSegmentIds.length, 0);
   const skippedSegments = batchResults.reduce((total, result) => total + result.skippedSegmentIds.length, 0);
@@ -5378,12 +5601,25 @@ function aggregateTranslationRunResponse({
       targetMode,
       providerCalled,
       persisted,
-      persistedRunMetadata: false,
+      persistedRunMetadata,
       persistedPrompts: false,
       persistedRawProviderResponses: false,
       apiKeyPersisted: false
     }
   };
+}
+
+function needsProgressCheck(batch: CoreTranslationRunExecuteBatchResult) {
+  return ["network_error", "invalid_json_response", "invalid_response", "http_error",
+    "run_execute_failed", "run_execute_empty_result", "progress_changed",
+    "progress_error", "segment_conflict", "translation_conflict", "provider_timeout", "provider_connection_failed",
+    "internal_error"].includes(batch.error?.code ?? "");
+}
+
+function retryableBatches(response: CoreTranslationRunExecuteResponse | null) {
+  return (response?.batchResults ?? [])
+    .filter(batch => batch.status === "failed" && !needsProgressCheck(batch) && batch.failedSegmentIds.length)
+    .map(batch => ({ ...batch, segmentIds: batch.failedSegmentIds }));
 }
 
 function failedSegmentIdsFromTranslationRun(response: CoreTranslationRunExecuteResponse | null): string[] {
@@ -5394,10 +5630,7 @@ function failedSegmentIdsFromTranslationRun(response: CoreTranslationRunExecuteR
   const seen = new Set<string>();
   const segmentIds: string[] = [];
 
-  for (const batch of response.batchResults) {
-    if (batch.status !== "failed") {
-      continue;
-    }
+  for (const batch of retryableBatches(response)) {
 
     for (const segmentId of batch.segmentIds) {
       if (seen.has(segmentId)) {
@@ -5447,7 +5680,7 @@ function providerBatchRunStatus({
   isLoadingProviderTranslationBatch: boolean;
   isSavingProviderTranslationBatch: boolean;
   providerBatchMessage: string;
-  providerBatchPreview: CoreProviderTranslationBatchResponse | null;
+  providerBatchPreview: BatchPreview | null;
   providerBatchSaveMessage: string;
 }): { label: string; className: string } | null {
   if (isSavingProviderTranslationBatch) {
@@ -5462,7 +5695,7 @@ function providerBatchRunStatus({
     return { label: "翻訳量を計算中", className: "preview-status-loading" };
   }
 
-  if (providerBatchSaveMessage.includes("失敗") || providerBatchMessage.includes("未保存です")) {
+  if (providerBatchPreview?.saveFailed) {
     return { label: "一部保存失敗", className: "preview-status-warning" };
   }
 

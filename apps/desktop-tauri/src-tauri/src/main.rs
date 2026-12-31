@@ -5,6 +5,8 @@ mod sidecar_job;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod webview_runtime;
 
+mod project_history;
+
 use serde::{Deserialize, Deserializer, Serialize};
 #[cfg(windows)]
 use std::ffi::c_void;
@@ -504,8 +506,31 @@ fn get_app_info(app: tauri::AppHandle) -> AppInfoPayload {
 }
 
 #[tauri::command]
-async fn select_project_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    select_project_folder_impl(app).await
+async fn select_project_folder(
+    app: tauri::AppHandle,
+    purpose: Option<String>,
+    language: Option<UiLanguage>,
+    initial: Option<PathBuf>,
+) -> Result<Option<String>, String> {
+    let en = matches!(language, Some(UiLanguage::En));
+    let title = match (purpose.as_deref(), en) {
+        (Some("open"), true) => "Open project",
+        (Some("open"), false) => "プロジェクトを開く",
+        (Some("empty"), true) => "Choose an empty folder",
+        (Some("backup"), true) => "Choose a backup folder",
+        (Some("backup"), false) => "バックアップの世代フォルダーを選択",
+        (Some("empty"), false) => "空のフォルダーを選択",
+        (_, true) => "Choose a location",
+        (_, false) => "保存場所を選択",
+    };
+    let start = initial.filter(|p| p.is_absolute()).and_then(|p| {
+        if p.is_dir() {
+            Some(p)
+        } else {
+            app.path().document_dir().ok().filter(|dir| dir.is_dir())
+        }
+    });
+    select_project_folder_impl(app, title, start).await
 }
 
 #[tauri::command]
@@ -541,6 +566,7 @@ fn main() {
             clear_last_project_path,
             get_app_info,
             select_project_folder,
+            project_history::project_history,
             select_import_file,
             select_txt_file
         ])
@@ -1285,7 +1311,7 @@ fn wide_null(value: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-async fn select_project_folder_impl(_app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn select_project_folder_impl(_app: tauri::AppHandle, title: &str, start: Option<PathBuf>) -> Result<Option<String>, String> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
@@ -1302,12 +1328,15 @@ async fn select_project_folder_impl(_app: tauri::AppHandle) -> Result<Option<Str
             dialog
                 .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
                 .map_err(|error| format!("フォルダ選択設定を適用できませんでした: {error}"))?;
-            dialog
-                .SetTitle(&HSTRING::from("プロジェクト保存フォルダを選択"))
-                .map_err(|error| format!("フォルダ選択タイトルを設定できませんでした: {error}"))?;
-            dialog
-                .SetOkButtonLabel(&HSTRING::from("選択"))
-                .map_err(|error| format!("フォルダ選択ボタンを設定できませんでした: {error}"))?;
+            dialog.SetTitle(&HSTRING::from(title))
+                .map_err(|_| "folder_title".to_string())?;
+            if let Some(start) = &start {
+                use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+                let path = wide_null(&start.to_string_lossy());
+                if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(path.as_ptr()), None) {
+                    let _ = dialog.SetFolder(&item);
+                }
+            }
 
             match dialog.Show(None) {
                 Ok(()) => {}
@@ -1337,12 +1366,12 @@ async fn select_project_folder_impl(_app: tauri::AppHandle) -> Result<Option<Str
 }
 
 #[cfg(target_os = "macos")]
-async fn select_project_folder_impl(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let path = app
-        .dialog()
-        .file()
-        .set_title("プロジェクト保存フォルダを選択")
-        .blocking_pick_folder();
+async fn select_project_folder_impl(app: tauri::AppHandle, title: &str, start: Option<PathBuf>) -> Result<Option<String>, String> {
+    let mut dialog = app.dialog().file().set_title(title);
+    if let Some(folder) = start {
+        dialog = dialog.set_directory(folder);
+    }
+    let path = dialog.blocking_pick_folder();
     path.map(dialog_file_path_to_string).transpose()
 }
 
@@ -1532,7 +1561,7 @@ async fn select_import_file_impl(
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-async fn select_project_folder_impl(_app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn select_project_folder_impl(_app: tauri::AppHandle, _title: &str, _start: Option<PathBuf>) -> Result<Option<String>, String> {
     Err("この環境ではフォルダ選択に未対応です。保存先を手入力してください。".to_string())
 }
 

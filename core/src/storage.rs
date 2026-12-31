@@ -36,7 +36,7 @@ impl ProjectDirectory {
         Self::open(path, true)
     }
 
-    fn open(path: &Path, create: bool) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path, create: bool) -> io::Result<Self> {
         #[cfg(windows)]
         let handles = {
             use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -95,7 +95,7 @@ impl ProjectDirectory {
         Ok(directory)
     }
 
-    fn check_identity(&self) -> io::Result<()> {
+    pub(crate) fn check_identity(&self) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -184,7 +184,7 @@ pub(crate) fn replace_project_meta(
 }
 
 // Check the opened object before reading or truncating it. Never follow a leaf link.
-fn open_regular_file(path: &Path, write: bool) -> io::Result<fs::File> {
+pub(crate) fn open_regular_file(path: &Path, write: bool) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(write);
     #[cfg(unix)]
@@ -308,6 +308,22 @@ pub(crate) fn open_project_database(
     Ok(connection)
 }
 
+// Hold SQLite's writer reservation across operations that also depend on the
+// sidecar metadata. No SQL is written on this connection. Drop releases it.
+pub(crate) fn reserve_project_write(project: &Path) -> Result<Connection, ApiError> {
+    let db = open_project_database(&project.join("project.db"), OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|_| ApiError::bad_request("invalid_project_db", "cannot open project database"))?;
+    db.busy_timeout(std::time::Duration::ZERO)
+        .and_then(|_| db.execute_batch("BEGIN IMMEDIATE"))
+        .map_err(|err| match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                ApiError::conflict("project_busy", "project is in use")
+            }
+            _ => ApiError::internal("cannot reserve project for writing"),
+        })?;
+    Ok(db)
+}
+
 pub(crate) fn create_project_db(
     db_path: &PathBuf,
     created_at: &str,
@@ -355,6 +371,7 @@ fn initialize_project_schema(
 
         CREATE TABLE IF NOT EXISTS segments (
             id TEXT PRIMARY KEY,
+            input_revision INTEGER NOT NULL DEFAULT 0,
             project_id TEXT NOT NULL,
             import_job_id TEXT,
             stable_key TEXT NOT NULL,

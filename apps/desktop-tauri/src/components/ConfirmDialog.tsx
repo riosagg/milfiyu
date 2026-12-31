@@ -9,6 +9,7 @@ type ConfirmDialogProps = {
   disabled?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  saveAction?: { label: string; onSave: () => void };
 };
 
 export function ConfirmDialog({
@@ -19,7 +20,8 @@ export function ConfirmDialog({
   cancelLabel,
   disabled = false,
   onCancel,
-  onConfirm
+  onConfirm,
+  saveAction
 }: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -92,6 +94,11 @@ export function ConfirmDialog({
           <button className="danger-button" disabled={disabled} onClick={onConfirm} type="button">
             {confirmLabel}
           </button>
+          {saveAction && (
+            <button className="compact-primary-button" disabled={disabled} onClick={saveAction.onSave} type="button">
+              {saveAction.label}
+            </button>
+          )}
         </div>
       </div>
     </div>

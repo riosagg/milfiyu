@@ -6,13 +6,13 @@ Translate stories and game dialogue on Windows with the speaker, listener and sc
 
 ## Install on Windows x64
 
-Version 0.1.0 is a preview. Try the sample below first and keep your original files safe. The installer includes the desktop app and its local Core process. You can start without developer tools, an AI model or an account.
+Version 0.2.0 is a preview. Try the sample below first and keep your original files safe. The installer includes the desktop app and its local Core process. You can start without developer tools, an AI model or an account.
 
-1. On the official MILFIYU GitHub repository, open **Releases** and select 0.1.0. Under **Assets**, download `Milfiyu_0.1.0_x64-setup.exe` and `SHA256SUMS.txt` to one folder. Wait for both files to be available.
+1. When both files are available, on the official MILFIYU GitHub repository, open **Releases** and select 0.2.0. Under **Assets**, download `Milfiyu_0.2.0_x64-setup.exe` and `SHA256SUMS.txt` to one folder.
 2. Open PowerShell in that folder. Compare all 64 characters of the result below with the value in the release notes and the entry for the installer in `SHA256SUMS.txt`. Letter case does not matter.
 
    ```powershell
-   (Get-FileHash -LiteralPath .\Milfiyu_0.1.0_x64-setup.exe -Algorithm SHA256).Hash
+   (Get-FileHash -LiteralPath .\Milfiyu_0.2.0_x64-setup.exe -Algorithm SHA256).Hash
    ```
 
 3. **This installer is unsigned.** Windows may show a [SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) or unknown publisher warning. A matching [file hash](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-filehash) checks file contents. It cannot establish who published the file. Stop if you cannot verify the source or hash, the values differ or your device blocks the installer. Keep device protection enabled.
@@ -29,9 +29,9 @@ Wait at the North Gate.
 I'll bring the map.
 ```
 
-1. In **Dashboard**, enter “North Gate” as the title. Choose English as the source language and Japanese as the target. Pick a new empty folder and select **Create project**.
+1. On the **Dashboard**, select **New project**. Enter “North Gate” as the title. Choose English as the source language and Japanese as the target. Select a parent folder, check the resulting path and select **Create**.
 2. In **Import**, choose TXT, select `gate.txt` and click **Import TXT**. **Segments** should show two rows in the original order.
-3. In **Review**, select the first row. **Save changes clears the translation if the status is Untranslated.** Enter `北門で待っていてください。` in **Translation** and click **Mark as reviewed**. Repeat for the second row with `地図は私が持っていきます。`.
+3. In , select the first row. **In the v0.2.0 release, Save changes clears the translation if the status is Untranslated.** Enter `北門で待っていてください。` in **Translation** and click **Mark as reviewed**. Repeat for the second row with `地図は私が持っていきます。`.
 4. In **Export**, choose CSV and **Reviewed only**. Click **Run preview**. Once you see two eligible rows, click **Export CSV**. Open the file in the project's `exports` folder and check that both translations appear in order.
 
 **Zero eligible rows?** Check the text and status in Review. “Reviewed only” includes the statuses “Reviewed” and “Manual fixed”.
@@ -74,7 +74,8 @@ Import the same text into a fresh project so you can try an untranslated row. Su
 - Depending on settings, a request can include surrounding lines, characters, relationships, glossary entries and scene notes. Shared context can travel with a batch even when instructions apply to individual rows. For local work, use a local endpoint and model that do not forward requests elsewhere.
 - API keys stay in memory for the session. **Save API settings** can retain the endpoint and model name. Re-enter your key after restart. Keep credentials out of URLs. MILFIYU does not persist raw provider responses.
 - Closing MILFIYU leaves your model server running. The server decides when to stop generation after a disconnect. If a request stays active, check whether an API relay is keeping the connection open.
-- The folder you chose contains `project.db`, `project.meta.json` and exports. Close the app before copying the whole folder for backup. Use **Open project** and select the folder to resume. Keep the original manuscript separately.
+- Before opening an older project in 0.2.0, close the app, copy the entire project folder and use **Open project** on the copy. Keep manuscripts and exports separately.
+- Use the translation history in **Review** to recover a previous translation. For a project backup, verify it on the **Dashboard** and restore it to a separate folder. Automatic backups are opt-in for each project.
 - Older development databases have no automatic migration or repair. If one fails to open, preserve it and import your source into a fresh project. This will not transfer prior translations or settings.
 
 ## Formats and help

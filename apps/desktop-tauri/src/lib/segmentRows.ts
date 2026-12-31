@@ -11,6 +11,8 @@ export function coreSegmentToRow(segment: CoreSegmentDto, index: number, fallbac
     listenerId: segment.listenerId,
     mappingStatus: segment.mappingStatus,
     translationStatus: segment.translationStatus,
+    inputRevision: segment.inputRevision,
+    translationRevision: segment.translationRevision,
     chapter: segment.chapterContextName ?? "-",
     scene: segment.sceneContextName ?? "-",
     chapterContextId: segment.chapterContextId,

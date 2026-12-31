@@ -1,3 +1,6 @@
+pub(crate) mod history;
+pub(crate) mod progress;
+
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use rusqlite::{params, Connection, OpenFlags, Row};
@@ -132,6 +135,7 @@ pub(crate) struct TranslationRunPlanPreviewRequest {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TranslationRunExecuteRequest {
+    pub(crate) progress: Option<progress::Checkpoint>,
     pub(crate) qa_rules: QaRules,
     pub(crate) qa_config: Option<qa::QaConfiguration>,
     pub(crate) project_path: String,
@@ -342,6 +346,7 @@ pub(crate) struct TranslationListRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TranslationUpdateRequest {
+    pub(crate) expected_revision: Option<i64>,
     pub(crate) project_path: String,
     pub(crate) segment_id: String,
     pub(crate) translated_text: Option<Option<String>>,
@@ -409,6 +414,8 @@ pub(crate) struct MockTranslationTrace {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProviderTranslationPreviewResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) unknown_run_id: Option<String>,
     pub(crate) qa: QaReport,
     pub(crate) project: MockTranslationProject,
     pub(crate) segment_order: Vec<String>,
@@ -590,6 +597,8 @@ pub(crate) struct TranslationContextEstimateTrace {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TranslationRunPlanPreviewResponse {
+    input_revisions: BTreeMap<String, i64>,
+    revisions: BTreeMap<String, i64>,
     pub(crate) project: MockTranslationProject,
     pub(crate) run_plan: TranslationRunPlan,
     pub(crate) trace: TranslationRunPlanTrace,
@@ -704,6 +713,8 @@ pub(crate) struct TranslationListResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TranslationRecord {
+    pub(crate) input_revision: i64,
+    pub(crate) translation_revision: i64,
     pub(crate) segment_id: String,
     pub(crate) import_order: i64,
     pub(crate) display_order: i64,
@@ -724,6 +735,9 @@ struct TranslationSegment {
 
 #[derive(Debug, Clone)]
 struct RunPlanSegment {
+    unknown: bool,
+    input_revision: i64,
+    revision: i64,
     id: String,
     display_order: i64,
     source_text: String,
@@ -840,7 +854,11 @@ pub(crate) fn list_translations(
         .next()
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read translations"))?
     {
-        translations.push(translation_record_from_row(row)?);
+        translations.push(translation_record_from_row(
+            row,
+            &connection,
+            &project.project_id,
+        )?);
     }
 
     Ok(TranslationListResponse {
@@ -852,46 +870,7 @@ pub(crate) fn list_translations(
 pub(crate) fn update_translation(
     request: TranslationUpdateRequest,
 ) -> Result<TranslationRecord, ApiError> {
-    if let Some(status) = &request.translation_status {
-        validate_translation_status(status)?;
-    }
-
-    let project = open_project(OpenProjectRequest {
-        project_path: request.project_path,
-    })?;
-    let project_path = validated_project_path(&project.project_path)?;
-    let db_path = project_path.join("project.db");
-    let connection =
-        crate::storage::open_project_database(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|_| ApiError::internal("failed to open project.db"))?;
-    let existing =
-        select_translation_record(&connection, &project.project_id, &request.segment_id)?;
-    let (translated_text, translation_status) = next_translation_state(
-        &existing,
-        &request.translated_text,
-        &request.translation_status,
-    )?;
-    let updated_at = next_update_timestamp(&existing.updated_at);
-
-    connection
-        .execute(
-            "UPDATE segments
-            SET
-                translated_text = ?1,
-                translation_status = ?2,
-                updated_at = ?3
-            WHERE project_id = ?4 AND id = ?5",
-            params![
-                translated_text,
-                translation_status,
-                updated_at,
-                &project.project_id,
-                &request.segment_id
-            ],
-        )
-        .map_err(|_| ApiError::internal("failed to update translation"))?;
-
-    select_translation_record(&connection, &project.project_id, &request.segment_id)
+    history::save(history::Change::Edit(request))
 }
 
 pub(crate) fn run_mock_translation(
@@ -915,6 +894,13 @@ pub(crate) fn run_mock_translation(
 
 pub(crate) fn run_provider_translation_preview(
     request: ProviderTranslationPreviewRequest,
+) -> Result<ProviderTranslationPreviewResponse, ApiError> {
+    run_provider_translation_preview_checked(request, || Ok(()))
+}
+
+pub(crate) fn run_provider_translation_preview_checked(
+    request: ProviderTranslationPreviewRequest,
+    before_send: impl FnOnce() -> Result<(), ApiError>,
 ) -> Result<ProviderTranslationPreviewResponse, ApiError> {
     validate_segment_ids(&request.segment_ids)?;
     validate_provider_config(&request.provider)?;
@@ -949,7 +935,16 @@ pub(crate) fn run_provider_translation_preview(
     )?;
     let configuration = qa::effective_configuration(request.qa_config.as_ref(), &request.qa_rules)?;
     qa::validate_project_configuration(&request.project_path, &configuration)?;
-    let qa_targets = qa::freeze_prompt_targets(&segment_order, prompt_context.as_ref());
+    let qa_targets = qa::freeze_prompt_targets(
+        segments.iter().map(|s| (&s.id, s.source_text.as_str())),
+        prompt_context.as_ref(),
+        &configuration,
+    );
+    let unknown_run_id = match segment_order.as_slice() {
+        [id] => progress::unknown_run(&request.project_path, id)?,
+        _ => None,
+    };
+    before_send()?;
     let provider_result =
         call_provider(&base_url, &request.provider, request.temperature, &prompt)?;
     let translated_by_id =
@@ -981,6 +976,7 @@ pub(crate) fn run_provider_translation_preview(
     }
 
     Ok(ProviderTranslationPreviewResponse {
+        unknown_run_id,
         qa,
         project: MockTranslationProject {
             project_id: project.project_id,
@@ -1005,6 +1001,13 @@ pub(crate) fn run_provider_translation_preview(
 
 pub(crate) fn run_provider_translation_preview_batch(
     request: ProviderTranslationPreviewBatchRequest,
+) -> Result<ProviderTranslationPreviewBatchResponse, ApiError> {
+    run_provider_translation_preview_batch_checked(request, || Ok(()))
+}
+
+pub(crate) fn run_provider_translation_preview_batch_checked(
+    request: ProviderTranslationPreviewBatchRequest,
+    before_send: impl FnOnce() -> Result<(), ApiError>,
 ) -> Result<ProviderTranslationPreviewBatchResponse, ApiError> {
     validate_segment_ids(&request.segment_ids)?;
     validate_provider_config(&request.provider)?;
@@ -1040,7 +1043,12 @@ pub(crate) fn run_provider_translation_preview_batch(
     )?;
     let configuration = qa::effective_configuration(request.qa_config.as_ref(), &request.qa_rules)?;
     qa::validate_project_configuration(&request.project_path, &configuration)?;
-    let qa_targets = qa::freeze_prompt_targets(&segment_order, prompt_context.as_ref());
+    let qa_targets = qa::freeze_prompt_targets(
+        segments.iter().map(|s| (&s.id, s.source_text.as_str())),
+        prompt_context.as_ref(),
+        &configuration,
+    );
+    before_send()?;
     let provider_result =
         call_provider(&base_url, &request.provider, request.temperature, &prompt)?;
     let translated_by_id =
@@ -1206,6 +1214,12 @@ pub(crate) fn preview_translation_run_plan(
     let mut eligible_segments = Vec::new();
 
     for segment in candidate_segments {
+        if segment.unknown {
+            *excluded_counts_by_status
+                .entry("unknown".to_owned())
+                .or_insert(0) += 1;
+            continue;
+        }
         if should_include_run_plan_segment(
             &segment.translation_status,
             matches!(request.target, TranslationRunPlanTarget::Untranslated),
@@ -1281,6 +1295,14 @@ pub(crate) fn preview_translation_run_plan(
     }
 
     Ok(TranslationRunPlanPreviewResponse {
+        input_revisions: eligible_segments
+            .iter()
+            .map(|s| (s.id.clone(), s.input_revision))
+            .collect(),
+        revisions: eligible_segments
+            .iter()
+            .map(|s| (s.id.clone(), s.revision))
+            .collect(),
         project: MockTranslationProject {
             project_id: project.project_id,
             display_name: project.display_name,
@@ -1361,6 +1383,20 @@ pub(crate) fn execute_translation_run(
 
     let configuration = qa::effective_configuration(request.qa_config.as_ref(), &request.qa_rules)?;
     qa::validate_project_configuration(&request.project_path, &configuration)?;
+    if request.progress.is_some() {
+        let TranslationRunPlanTarget::SegmentIds(ids) = &request.target else {
+            return Err(ApiError::bad_request(
+                "validation_error",
+                "tracked runs require explicit segment IDs",
+            ));
+        };
+        if plan.run_plan.batches.len() != 1 || ids.len() != plan.revisions.len() {
+            return Err(ApiError::conflict(
+                "progress_changed",
+                "batch changed, create a new plan",
+            ));
+        }
+    }
     let mut batch_results = Vec::new();
     let mut qa_segments: Vec<_> = plan
         .run_plan
@@ -1378,9 +1414,9 @@ pub(crate) fn execute_translation_run(
     let mut persisted = false;
 
     for batch in &plan.run_plan.batches {
-        provider_called = true;
-        let preview =
-            run_provider_translation_preview_batch(ProviderTranslationPreviewBatchRequest {
+        let mut submitted = false;
+        let preview = run_provider_translation_preview_batch_checked(
+            ProviderTranslationPreviewBatchRequest {
                 qa_rules: request.qa_rules.clone(),
                 qa_config: request.qa_config.clone(),
                 project_path: request.project_path.clone(),
@@ -1396,7 +1432,33 @@ pub(crate) fn execute_translation_run(
                 include_glossary: request.include_glossary,
                 include_unconfirmed_context: request.include_unconfirmed_context,
                 temperature: request.temperature,
-            });
+            },
+            || {
+                if let Some(checkpoint) = &request.progress {
+                    checkpoint.claim(
+                        &request.project_path,
+                        &plan.revisions,
+                        &plan.input_revisions,
+                    )?;
+                } else {
+                    progress::verify(
+                        &request.project_path,
+                        &batch.segment_ids,
+                        &plan.input_revisions,
+                        &plan.revisions,
+                    )?;
+                }
+                submitted = true;
+                Ok(())
+            },
+        );
+        provider_called |= submitted;
+        if !submitted
+            && (request.progress.is_some()
+                || matches!(&preview,Err(err) if err.code=="progress_changed"))
+        {
+            return Err(preview.err().expect("pre-send validation failed"));
+        }
 
         match preview {
             Ok(preview) => {
@@ -1417,12 +1479,18 @@ pub(crate) fn execute_translation_run(
                         continue;
                     }
 
-                    match update_translation(TranslationUpdateRequest {
-                        project_path: request.project_path.clone(),
-                        segment_id: translation.segment_id.clone(),
-                        translated_text: Some(Some(translation.translated_text)),
-                        translation_status: Some(STATUS_MACHINE_TRANSLATED.to_string()),
-                    }) {
+                    match history::save_run(
+                        TranslationUpdateRequest {
+                            expected_revision: Some(plan.revisions[&translation.segment_id]),
+                            project_path: request.project_path.clone(),
+                            segment_id: translation.segment_id.clone(),
+                            translated_text: Some(Some(translation.translated_text)),
+                            translation_status: Some(STATUS_MACHINE_TRANSLATED.to_string()),
+                        },
+                        request.progress.as_ref(),
+                        "saved",
+                        plan.input_revisions[&translation.segment_id],
+                    ) {
                         Ok(_) => {
                             persisted = true;
                             saved_segment_ids.push(translation.segment_id);
@@ -1486,6 +1554,13 @@ pub(crate) fn execute_translation_run(
                 let (failed_segment_ids, skipped_segment_ids, error_status_save_error) =
                     mark_failed_run_segments_as_error(
                         &request.project_path,
+                        &plan.revisions,
+                        &plan.input_revisions,
+                        request.progress.as_ref(),
+                        matches!(
+                            error.code,
+                            "provider_timeout" | "provider_connection_failed"
+                        ),
                         &batch.segment_ids,
                         request.include_reviewed,
                         request.include_manual_fixed,
@@ -1561,7 +1636,7 @@ pub(crate) fn execute_translation_run(
             target_mode: plan.trace.target_mode,
             provider_called,
             persisted,
-            persisted_run_metadata: false,
+            persisted_run_metadata: request.progress.is_some(),
             persisted_prompts: false,
             persisted_raw_provider_responses: false,
             api_key_persisted: false,
@@ -3937,6 +4012,7 @@ fn load_run_plan_segments(project: &ProjectRecord) -> Result<Vec<RunPlanSegment>
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to query segments"))?;
     let mut segments = Vec::new();
     let labels_by_segment_id = load_segment_work_context_labels(&connection, &project.project_id)?;
+    let unknowns = progress::unknowns(&connection)?;
 
     while let Some(row) = rows
         .next()
@@ -3956,7 +4032,15 @@ fn load_run_plan_segments(project: &ProjectRecord) -> Result<Vec<RunPlanSegment>
         })?;
         let labels = labels_by_segment_id.get(segment_id.as_str());
 
+        let revision = history::revision(&connection, &project.project_id, &segment_id)?;
         segments.push(RunPlanSegment {
+            unknown: !unknowns.is_empty() && unknowns.contains(&(segment_id.clone(), revision)),
+            input_revision: crate::layers::segments::input_revision(
+                &connection,
+                &project.project_id,
+                &segment_id,
+            )?,
+            revision,
             id: segment_id,
             display_order: row.get(1).map_err(|_| {
                 ApiError::bad_request("invalid_project_db", "failed to read segment")
@@ -4222,6 +4306,10 @@ fn is_protected_translation_status_value(
 
 fn mark_failed_run_segments_as_error(
     project_path: &str,
+    revisions: &BTreeMap<String, i64>,
+    inputs: &BTreeMap<String, i64>,
+    progress: Option<&progress::Checkpoint>,
+    uncertain: bool,
     segment_ids: &[String],
     include_reviewed: bool,
     include_manual_fixed: bool,
@@ -4229,52 +4317,39 @@ fn mark_failed_run_segments_as_error(
     let mut failed_segment_ids = Vec::new();
     let mut skipped_segment_ids = Vec::new();
     let mut save_error = None;
-
-    let project = open_project(OpenProjectRequest {
-        project_path: project_path.to_string(),
-    })?;
-    let validated_path = validated_project_path(&project.project_path)?;
-    let db_path = validated_path.join("project.db");
-    let connection =
-        crate::storage::open_project_database(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(|_| ApiError::internal("failed to open project.db"))?;
-
     for segment_id in segment_ids {
-        let existing = select_translation_record(&connection, &project.project_id, segment_id)?;
-        if is_protected_translation_status_value(
-            &existing.translation_status,
+        if is_protected_translation_status(
+            project_path,
+            segment_id,
             include_reviewed,
             include_manual_fixed,
-        ) {
+        )? {
             skipped_segment_ids.push(segment_id.clone());
             continue;
         }
-
-        let updated_at = next_update_timestamp(&existing.updated_at);
-        match connection.execute(
-            "UPDATE segments
-            SET translation_status = ?1, updated_at = ?2
-            WHERE project_id = ?3 AND id = ?4",
-            params![STATUS_ERROR, updated_at, &project.project_id, segment_id],
+        failed_segment_ids.push(segment_id.clone());
+        if progress.is_some() && uncertain {
+            // A timeout does not prove that the remote request failed.
+            continue;
+        }
+        if let Err(error) = history::save_run(
+            TranslationUpdateRequest {
+                project_path: project_path.to_string(),
+                segment_id: segment_id.clone(),
+                expected_revision: Some(revisions[segment_id]),
+                translated_text: None,
+                translation_status: Some(STATUS_ERROR.to_owned()),
+            },
+            progress,
+            "failed",
+            inputs[segment_id],
         ) {
-            Ok(updated) if updated > 0 => failed_segment_ids.push(segment_id.clone()),
-            Ok(_) => {
-                failed_segment_ids.push(segment_id.clone());
-                save_error = Some(TranslationRunExecuteError {
-                    code: "segment_not_found".to_string(),
-                    message: "segmentId does not exist in this project".to_string(),
-                });
-            }
-            Err(_) => {
-                failed_segment_ids.push(segment_id.clone());
-                save_error = Some(TranslationRunExecuteError {
-                    code: "internal_error".to_string(),
-                    message: "failed to mark failed translation as error".to_string(),
-                });
-            }
+            save_error = Some(TranslationRunExecuteError {
+                code: error.code.to_owned(),
+                message: error.message,
+            });
         }
     }
-
     Ok((failed_segment_ids, skipped_segment_ids, save_error))
 }
 
@@ -4362,13 +4437,13 @@ fn next_translation_state(
         .clone()
         .unwrap_or_else(|| existing.translation_status.clone());
 
-    validate_translation_text_status(&next_text, &next_status)?;
+    validate_translation_text_status(next_text.as_deref(), &next_status)?;
 
     Ok((next_text, next_status))
 }
 
-fn validate_translation_text_status(
-    translated_text: &Option<String>,
+pub(crate) fn validate_translation_text_status(
+    translated_text: Option<&str>,
     translation_status: &str,
 ) -> Result<(), ApiError> {
     validate_translation_status(translation_status)?;
@@ -4377,10 +4452,7 @@ fn validate_translation_text_status(
         return Ok(());
     }
 
-    let has_text = translated_text
-        .as_ref()
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
+    let has_text = translated_text.is_some_and(|value| !value.trim().is_empty());
 
     if matches!(
         translation_status,
@@ -4396,7 +4468,7 @@ fn validate_translation_text_status(
     Ok(())
 }
 
-fn select_translation_record(
+pub(crate) fn select_translation_record(
     connection: &Connection,
     project_id: &str,
     segment_id: &str,
@@ -4431,10 +4503,14 @@ fn select_translation_record(
         ));
     };
 
-    translation_record_from_row(row)
+    translation_record_from_row(row, connection, project_id)
 }
 
-fn translation_record_from_row(row: &Row<'_>) -> Result<TranslationRecord, ApiError> {
+fn translation_record_from_row(
+    row: &Row<'_>,
+    connection: &Connection,
+    project_id: &str,
+) -> Result<TranslationRecord, ApiError> {
     let source_ref_json: String = row
         .get(8)
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read translations"))?;
@@ -4445,10 +4521,17 @@ fn translation_record_from_row(row: &Row<'_>) -> Result<TranslationRecord, ApiEr
         )
     })?;
 
+    let segment_id: String = row
+        .get(0)
+        .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read translations"))?;
     Ok(TranslationRecord {
-        segment_id: row.get(0).map_err(|_| {
-            ApiError::bad_request("invalid_project_db", "failed to read translations")
-        })?,
+        input_revision: crate::layers::segments::input_revision(
+            connection,
+            project_id,
+            &segment_id,
+        )?,
+        translation_revision: history::revision(connection, project_id, &segment_id)?,
+        segment_id,
         import_order: row.get(1).map_err(|_| {
             ApiError::bad_request("invalid_project_db", "failed to read translations")
         })?,

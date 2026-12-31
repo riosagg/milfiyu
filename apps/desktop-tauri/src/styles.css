@@ -753,13 +753,226 @@ button[disabled] {
 .dashboard-grid {
   grid-template-areas:
     "project next"
-    "project context"
     "progress context"
     "recent .";
 }
 
 .dashboard-grid > :nth-child(1) {
   grid-area: project;
+  align-self: stretch;
+}
+
+.recent-project-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+}
+
+.project-language-pair {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 0.9em;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.project-language-arrow {
+  color: var(--primary);
+}
+
+.project-manager {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.project-actions {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.project-actions > .input {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.project-history-heading {
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+
+.recent-entry + .recent-entry {
+  border-top: 1px solid var(--line);
+}
+
+.recent-entry > .project-actions {
+  flex-wrap: nowrap;
+  padding: 6px 0;
+}
+
+.project-manager .recent-entry .recent-open:not(:hover) {
+  border-color: transparent;
+}
+
+.recent-entry .recent-open {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 5px 4px;
+  border-color: transparent;
+}
+
+.recent-project-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.recent-open .small {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  direction: rtl;
+  unicode-bidi: plaintext;
+}
+
+.recent-open svg {
+  width: 20px;
+  flex: none;
+  stroke: var(--primary);
+  fill: var(--primary-soft);
+  stroke-width: 1.6;
+}
+
+.recent-open[aria-current] {
+  opacity: 1;
+  background: var(--surface);
+  color: var(--text);
+  cursor: default;
+}
+
+.recent-open:not([aria-current]):hover:enabled {
+  background: var(--surface-muted);
+  border-color: var(--line);
+}
+
+.automatic-backup summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  color: var(--primary);
+}
+
+.automatic-backup[open] summary {
+  margin-bottom: 8px;
+}
+
+.automatic-backup .project-preview {
+  margin-bottom: 0;
+}
+
+.backup-actions {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.backup-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 10px;
+}
+
+.backup-folders {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.backup-folders input {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.project-dialog {
+  width: min(520px, 94vw);
+  max-height: 92vh;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 18px 42px rgba(31, 42, 54, 0.24);
+  overflow-wrap: anywhere;
+}
+
+.project-dialog::backdrop {
+  background: rgba(16, 25, 38, .4);
+}
+
+.project-dialog h2 {
+  font-size: 1.1em;
+  margin: 0 0 14px;
+}
+
+.project-dialog fieldset {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+}
+
+.project-dialog summary {
+  cursor: pointer;
+  color: var(--primary);
+}
+
+.project-preview {
+  user-select: text;
+  overflow-wrap: anywhere;
+  background: var(--surface-muted);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 10px;
+  margin: 6px 0;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.project-check {
+  display: block;
+  margin: 10px 0;
+}
+
+.project-problem:not(:empty) {
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  padding: 8px;
+  margin-top: 6px;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+.project-footer {
+  justify-content: flex-end;
+  margin-top: 14px;
 }
 
 .dashboard-grid > :nth-child(2) {
@@ -1172,6 +1385,7 @@ tr.selected.multi-selected {
 .translation-qa-body { padding-top: 8px; min-width: 0; }
 .qa-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 8px 0; }
 .qa-controls select { max-width: 100%; }
+.qa-name-inputs input { flex: 1 1 9rem; min-width: 0; max-width: 100%; }
 .qa-controls label { display: flex; align-items: center; gap: 6px; }
 .qa-report { margin-top: 16px; padding-top: 8px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .qa-row { border-top: 1px solid var(--line); padding: 8px 0; min-width: 0; }
@@ -1484,6 +1698,32 @@ tr.selected.multi-selected {
   cursor: pointer;
   color: var(--muted);
   font-size: 12px;
+}
+
+.review-history-list {
+  display: grid;
+  gap: 12px;
+  max-height: 34vh;
+  overflow: auto;
+  margin-top: 8px;
+}
+
+.review-history article {
+  min-width: 0;
+}
+
+.review-history article p {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-history .toolbar {
+  flex-wrap: wrap;
+}
+
+.review-history .toolbar button {
+  margin-inline-start: auto;
 }
 
 .review-details-grid {
@@ -2390,6 +2630,38 @@ tr.selected.multi-selected {
   border: 1px solid #d8e1ea;
   border-radius: 8px;
   background: #fffdfa;
+}
+
+.run-recovery {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.run-recovery .toolbar {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.run-recovery .compact-select {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.run-recovery-summary {
+  line-height: 1.7;
+  word-spacing: 0.5em;
+}
+
+.run-recovery-summary > span {
+  display: inline-block;
+  word-spacing: normal;
+}
+
+.run-recovery .context-preview-warning,
+.translation-run-result > .context-preview-warning {
+  display: block;
+  line-height: 1.5;
 }
 
 .run-plan-controls {
@@ -3570,6 +3842,18 @@ tr.selected.multi-selected {
   gap: 10px;
   margin-bottom: 8px;
   text-align: left;
+}
+
+.backup-list {
+  max-height: 46vh;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.step-button > span:nth-child(2) {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .step-number {
