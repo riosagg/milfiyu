@@ -82,84 +82,147 @@ pub(in crate::layers::qa) fn assess_dialogues(
         if rows.is_empty() {
             continue;
         }
-        let mut assessment = None;
-        for rule in config.rules.iter().filter(|r| r.checker == ID) {
-            let complete = rows.len() == span.end() - span.start() + 1
-                && rows.iter().all(|s| {
-                    config.applies(&rule.id, &s.segment_id)
-                        && available.contains_key(s.segment_id.as_str())
-                });
-            let outcome = if complete {
-                *assessment.get_or_insert_with(|| {
-                    inspect(rows.iter().map(|s| available[s.segment_id.as_str()]))
-                })
-            } else {
-                Outcome::Partial
-            };
-            for (i, row) in rows.iter().enumerate() {
-                let state = match outcome {
-                    Outcome::Partial => Assessment::Partial,
-                    Outcome::NoMarks => Assessment::NoMarks,
-                    Outcome::Mismatch(at) if at == i => Assessment::Review,
-                    _ => Assessment::Checked,
-                };
-                result
-                    .entry(row.segment_id.clone())
-                    .or_default()
-                    .insert(rule.id.clone(), state);
-            }
+        let mut passage = Passage::default();
+        for row in rows {
+            passage.push(
+                row.source_order_index,
+                &row.segment_id,
+                available.get(row.segment_id.as_str()).copied(),
+                config,
+            );
+        }
+        for row in rows {
+            result.insert(
+                row.segment_id.clone(),
+                passage.evidence(row.source_order_index, span, config),
+            );
         }
     }
     result
 }
+// Keep one summary per source passage, independent of page boundaries.
+// Positions are absolute so that a later closing mark can flag an earlier row.
+#[derive(Default)]
+pub(in crate::layers::qa) struct Passage {
+    balance: Balance,
+    available: usize,
+    partial_rules: std::collections::HashSet<String>,
+}
+
+impl Passage {
+    pub(in crate::layers::qa) fn push(
+        &mut self,
+        index: usize,
+        id: &str,
+        text: Option<&str>,
+        config: &QaConfiguration,
+    ) {
+        let Some(text) = text else { return };
+        self.available += 1;
+        self.balance.push(index, text);
+        for rule in config.rules.iter().filter(|r| r.checker == ID) {
+            if !self.partial_rules.contains(&rule.id) && !config.applies(&rule.id, id) {
+                self.partial_rules.insert(rule.id.clone());
+            }
+        }
+    }
+
+    pub(in crate::layers::qa) fn evidence(
+        &self,
+        index: usize,
+        span: &std::ops::RangeInclusive<usize>,
+        config: &QaConfiguration,
+    ) -> DialogueEvidence {
+        let outcome = self.balance.outcome(*span.start());
+        config
+            .rules
+            .iter()
+            .filter(|r| r.checker == ID)
+            .map(|rule| {
+                let state = if self.available != span.end() - span.start() + 1
+                    || self.partial_rules.contains(&rule.id)
+                {
+                    Assessment::Partial
+                } else {
+                    match outcome {
+                        Outcome::NoMarks => Assessment::NoMarks,
+                        Outcome::Mismatch(at) if at == index => Assessment::Review,
+                        _ => Assessment::Checked,
+                    }
+                };
+                (rule.id.clone(), state)
+            })
+            .collect()
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Outcome {
-    Partial,
     NoMarks,
     Balanced,
     Mismatch(usize),
 }
 
-// A balanced close/reopen at a line boundary is legitimate. Only localize a
-// suspect boundary after confirming an actual imbalance over the whole span.
-fn inspect<'a>(lines: impl Iterator<Item = &'a str>) -> Outcome {
-    let mut depth = 0;
-    let mut seen = false;
-    let mut first_gap = None;
-    let mut first_extra = None;
-    for (i, line) in lines.enumerate() {
+#[derive(Default)]
+struct Balance {
+    depth: usize,
+    seen: bool,
+    first_gap: Option<usize>,
+    first_extra: Option<usize>,
+    unmatched_close: Option<usize>,
+}
+
+impl Balance {
+    fn push(&mut self, i: usize, line: &str) {
+        if self.unmatched_close.is_some() {
+            return;
+        }
         for c in line.chars() {
             match c {
                 '「' => {
-                    seen = true;
-                    if depth > 0 {
-                        first_extra.get_or_insert(i);
+                    self.seen = true;
+                    if self.depth > 0 {
+                        self.first_extra.get_or_insert(i);
                     }
-                    depth += 1;
+                    self.depth += 1;
                 }
-                '」' if depth == 0 => return Outcome::Mismatch(first_gap.unwrap_or(i)),
-                '」' => depth -= 1,
+                '」' if self.depth == 0 => {
+                    self.unmatched_close = Some(self.first_gap.unwrap_or(i));
+                    return;
+                }
+                '」' => self.depth -= 1,
                 _ => {}
             }
         }
-        if depth == 0 {
-            first_gap.get_or_insert(i);
+        if self.depth == 0 {
+            self.first_gap.get_or_insert(i);
         }
     }
-    if !seen {
-        Outcome::NoMarks
-    } else if depth > 0 {
-        Outcome::Mismatch(first_extra.unwrap_or(0))
-    } else {
-        Outcome::Balanced
+
+    // Closing and reopening at a line boundary is legitimate.
+    fn outcome(&self, start: usize) -> Outcome {
+        if let Some(at) = self.unmatched_close {
+            Outcome::Mismatch(at)
+        } else if !self.seen {
+            Outcome::NoMarks
+        } else if self.depth > 0 {
+            Outcome::Mismatch(self.first_extra.unwrap_or(start))
+        } else {
+            Outcome::Balanced
+        }
     }
 }
 
 #[test]
 fn dialogue_balance_allows_reopening_and_reports_the_suspect_row() {
     use Outcome::*;
-    let check = |lines: [&str; 3]| inspect(lines.into_iter());
+    let check = |lines: [&str; 3]| {
+        let mut balance = Balance::default();
+        for (i, line) in lines.into_iter().enumerate() {
+            balance.push(i, line);
+        }
+        balance.outcome(0)
+    };
     assert!(matches!(
         check(["「待って。", "見て。", "あそこ」"]),
         Balanced

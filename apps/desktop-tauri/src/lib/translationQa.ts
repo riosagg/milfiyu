@@ -35,3 +35,58 @@ export function combineExecutionQa(
     }, segments, trace: { providerCalled: false, persisted: false }
   };
 }
+
+// B2 validates each batch (including ID uniqueness) before it reaches the UI.
+// Keep counters and reviewable details, never the complete sequence of reports.
+export function projectQaSummary(total: number, config: CoreQaConfiguration) {
+  const findings: CoreQaSegment[] = [];
+  const other: CoreQaSegment[] = [];
+  const coverage = config.rules.map(({ id, checker }) => ({
+    id, checker, checked: 0, not_checked: 0, not_applicable: 0, unsupported: 0, findings: 0
+  }));
+  const byId = new Map(coverage.map(rule => [rule.id, rule]));
+  const counts = {
+    processed: 0, available: 0, missing: 0, failed: 0, unverified: 0,
+    unchecked: 0, findings: 0, terms: 0
+  };
+  let generatedAt: string | undefined;
+  return {
+    append(report: CoreQaReport) {
+      generatedAt = report.generatedAt;
+      const c = report.completion;
+      counts.processed += c.expectedCount;
+      counts.available += c.availableCount;
+      counts.missing += c.missingCount;
+      counts.failed += c.failedCount;
+      counts.unverified += c.unverifiedCount;
+      for (const row of report.segments) {
+        counts.findings += row.findings.length;
+        counts.terms += row.checkedTermCount;
+        for (const finding of row.findings) {
+          const rule = finding.ruleId && byId.get(finding.ruleId);
+          if (rule) rule.findings++;
+        }
+        let unchecked = false;
+        let show = row.state !== "available";
+        for (const result of row.ruleResults ?? []) {
+          const rule = byId.get(result.ruleId);
+          if (rule) rule[result.status]++;
+          if (result.status !== "checked") show = true;
+          if (result.status === "not_checked" || result.status === "unsupported") unchecked = true;
+        }
+        if (unchecked) counts.unchecked++;
+        if (row.findings.length) findings.push(row);
+        else if (show) other.push(row);
+      }
+    },
+    finish(stopped: boolean) {
+      return {
+        total, stopped, generatedAt, counts, coverage,
+        pending: total - counts.processed,
+        rows: findings.concat(other)
+      };
+    }
+  };
+}
+
+export type ProjectQaResult = ReturnType<ReturnType<typeof projectQaSummary>["finish"]>;

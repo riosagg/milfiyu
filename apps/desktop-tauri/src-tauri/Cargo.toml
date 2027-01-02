@@ -1,6 +1,6 @@
 [package]
 name = "milfiyu-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "Milfiyu desktop shell"
 authors = ["Milfiyu contributors"]
 edition = "2021"

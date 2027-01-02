@@ -196,6 +196,62 @@ export function isTranslationQaReport(value: unknown): value is CoreQaReport {
   return c.status === (complete ? "complete" : "incomplete");
 }
 
+// The cursor counts requests. Phase offsets count rows and restart at zero
+// after preparation. Only check steps may contribute to saved-row totals.
+export type ProjectQaPosition = {
+  sessionId: string;
+  cursor: number;
+  total: number;
+  phase: "source" | "dialogue" | "check" | "done";
+  offset: number;
+  done: boolean;
+};
+
+export function isProjectQaStart(value: unknown): value is ProjectQaPosition {
+  return record(value) && typeof value.sessionId === "string" && /^[0-9a-f]{32}$/.test(value.sessionId) &&
+    value.cursor === 0 && count(value.total) && value.offset === 0 && value.report === undefined &&
+    (value.total === 0
+      ? value.done === true && value.phase === "done"
+      : value.done === false && (value.phase === "source" || value.phase === "check"));
+}
+
+export function isProjectQaStep(
+  value: unknown,
+  previous: ProjectQaPosition,
+  config: CoreQaConfiguration,
+  seen: ReadonlySet<string>
+): value is ProjectQaPosition & { report?: CoreQaReport } {
+  if (!record(value) || previous.done || value.sessionId !== previous.sessionId ||
+      value.cursor !== previous.cursor + 1 || value.total !== previous.total) return false;
+  const size = Math.min(500, previous.total - previous.offset);
+  const end = previous.offset + size;
+  const phaseComplete = end === previous.total;
+  const finished = previous.phase === "check" && phaseComplete;
+  if (value.done !== finished || value.offset !== (phaseComplete && !finished ? 0 : end)) return false;
+  if (!phaseComplete) {
+    if (value.phase !== previous.phase) return false;
+  } else if (finished) {
+    if (value.phase !== "done") return false;
+  } else if (value.phase !== "check" && !(previous.phase === "source" && value.phase === "dialogue")) {
+    return false;
+  }
+
+  if (previous.phase !== "check") return value.report === undefined && seen.size === 0;
+  const report = value.report;
+  return seen.size === previous.offset && isTranslationQaReport(report) &&
+    report.basis === "current_settings" && matchesQaSelection(report, undefined, config) &&
+    report.segments.length === size && !report.completion.duplicateSegmentIds.length &&
+    !report.completion.unexpectedSegmentIds.length &&
+    report.segments.every(row => {
+      if (seen.has(row.segmentId) || row.state === "pending" || row.state === "skipped") return false;
+      // The project summary adds this count across batches. Each applied
+      // mandatory-term rule contributes separately, even on the same row.
+      const terms = row.ruleResults?.reduce((total, rule) =>
+        rule.checker === "mandatory_terms" ? total + rule.checkedItems : total, 0);
+      return terms === row.checkedTermCount;
+    });
+}
+
 export function optionalExecutionQa(value: unknown, stage: "preview" | "saved_run", idsOrCount: unknown): boolean {
   if (value === undefined) return true; // Older Core responses remain usable.
   if (!isTranslationQaReport(value) || value.basis !== "execution_request" || value.stage !== stage) return false;

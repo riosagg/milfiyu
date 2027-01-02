@@ -6,7 +6,7 @@ use super::{is_han_ideograph, QaFinding, QaTarget};
 use serde_json::Value;
 mod character_names;
 mod dialogue_quotes;
-pub(super) use dialogue_quotes::{assess_dialogues, DialogueEvidence};
+pub(super) use dialogue_quotes::{assess_dialogues, DialogueEvidence, Passage};
 
 struct ForbidKanji;
 struct MandatoryTerms;

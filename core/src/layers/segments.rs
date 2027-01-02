@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection, OpenFlags, Row};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::projects::{open_project, OpenProjectRequest};
 use crate::{next_update_timestamp, validated_project_path, ApiError};
@@ -156,11 +157,11 @@ struct WorkContextLabelCandidate {
 }
 
 #[derive(Debug, Clone)]
-struct MatchedWorkContextLabel {
-    id: String,
-    name: String,
-    status: String,
-    scope_type: String,
+pub(crate) struct MatchedWorkContextLabel {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) status: String,
+    pub(crate) scope_type: String,
     priority_rank: usize,
     range_len: usize,
     insertion_order: usize,
@@ -168,13 +169,8 @@ struct MatchedWorkContextLabel {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SegmentWorkContextLabels {
-    pub(crate) chapter_context_id: Option<String>,
-    pub(crate) chapter_context_name: Option<String>,
-    pub(crate) chapter_context_status: Option<String>,
-    pub(crate) scene_context_id: Option<String>,
-    pub(crate) scene_context_name: Option<String>,
-    pub(crate) scene_context_status: Option<String>,
-    pub(crate) scene_context_scope_type: Option<String>,
+    pub(crate) chapter: Option<Rc<MatchedWorkContextLabel>>,
+    pub(crate) scene: Option<Rc<MatchedWorkContextLabel>>,
 }
 
 pub(crate) fn list_segments(request: SegmentListRequest) -> Result<SegmentListResponse, ApiError> {
@@ -929,13 +925,13 @@ fn attach_work_context_labels(
 
     for segment in segments {
         if let Some(labels) = labels_by_segment_id.get(segment.id.as_str()) {
-            segment.chapter_context_id = labels.chapter_context_id.clone();
-            segment.chapter_context_name = labels.chapter_context_name.clone();
-            segment.chapter_context_status = labels.chapter_context_status.clone();
-            segment.scene_context_id = labels.scene_context_id.clone();
-            segment.scene_context_name = labels.scene_context_name.clone();
-            segment.scene_context_status = labels.scene_context_status.clone();
-            segment.scene_context_scope_type = labels.scene_context_scope_type.clone();
+            segment.chapter_context_id = labels.chapter.as_ref().map(|v| v.id.clone());
+            segment.chapter_context_name = labels.chapter.as_ref().map(|v| v.name.clone());
+            segment.chapter_context_status = labels.chapter.as_ref().map(|v| v.status.clone());
+            segment.scene_context_id = labels.scene.as_ref().map(|v| v.id.clone());
+            segment.scene_context_name = labels.scene.as_ref().map(|v| v.name.clone());
+            segment.scene_context_status = labels.scene.as_ref().map(|v| v.status.clone());
+            segment.scene_context_scope_type = labels.scene.as_ref().map(|v| v.scope_type.clone());
         }
     }
 
@@ -946,67 +942,66 @@ pub(crate) fn load_segment_work_context_labels(
     connection: &Connection,
     project_id: &str,
 ) -> Result<HashMap<String, SegmentWorkContextLabels>, ApiError> {
-    let segment_order = load_segment_order_info(connection, project_id)?;
-    let order_by_segment_id: HashMap<&str, usize> = segment_order
-        .iter()
-        .enumerate()
-        .map(|(index, segment)| (segment.id.as_str(), index))
-        .collect();
     let contexts = load_active_work_context_label_candidates(connection, project_id)?;
-    let mut labels_by_segment_id = HashMap::new();
+    if contexts.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let segment_order = load_segment_order_info(connection, project_id)?;
+    let matches =
+        resolve_work_context_labels(contexts, segment_order.iter().map(|s| s.id.as_str()));
+    Ok(segment_order
+        .into_iter()
+        .zip(matches)
+        .filter(|(_, pair)| pair.chapter.is_some() || pair.scene.is_some())
+        .map(|(segment, pair)| (segment.id, pair))
+        .collect())
+}
 
-    for (segment_order_index, segment) in segment_order.iter().enumerate() {
-        let mut chapter_match: Option<MatchedWorkContextLabel> = None;
-        let mut scene_match: Option<MatchedWorkContextLabel> = None;
+/// Review already has the full project order, including rows that did not match.
+/// With no active contexts an empty slice represents absent labels at all positions.
+pub(super) fn ordered_work_context_labels<'a>(
+    connection: &Connection,
+    project_id: &str,
+    ids: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<Vec<SegmentWorkContextLabels>, ApiError> {
+    let contexts = load_active_work_context_label_candidates(connection, project_id)?;
+    Ok(resolve_work_context_labels(contexts, ids))
+}
 
-        for context in &contexts {
-            let Some((range_start, range_end)) = work_context_range(context, &order_by_segment_id)
-            else {
-                continue;
-            };
-
-            if segment_order_index < range_start || segment_order_index > range_end {
-                continue;
-            }
-
-            let label = MatchedWorkContextLabel {
-                id: context.id.clone(),
-                name: context.name.clone(),
-                status: context.status.clone(),
-                scope_type: context.scope_type.clone(),
-                priority_rank: work_context_priority_rank(&context.status),
-                range_len: range_end - range_start + 1,
-                insertion_order: context.insertion_order,
-            };
-
-            match context.scope_type.as_str() {
-                "chapter" => choose_preferred_label(&mut chapter_match, label),
-                "scene" | "selection" => choose_preferred_label(&mut scene_match, label),
+fn resolve_work_context_labels<'a>(
+    contexts: Vec<WorkContextLabelCandidate>,
+    ids: impl ExactSizeIterator<Item = &'a str>,
+) -> Vec<SegmentWorkContextLabels> {
+    if contexts.is_empty() {
+        return Vec::new();
+    }
+    let len = ids.len();
+    let order_by_segment_id: HashMap<&str, usize> =
+        ids.enumerate().map(|(index, id)| (id, index)).collect();
+    // Resolve each interval once. Rank the covering contexts just as for a single row.
+    let mut matches = vec![SegmentWorkContextLabels::default(); len];
+    for context in contexts {
+        let Some((start, end)) = work_context_range(&context, &order_by_segment_id) else {
+            continue;
+        };
+        let label = Rc::new(MatchedWorkContextLabel {
+            priority_rank: work_context_priority_rank(&context.status),
+            range_len: end - start + 1,
+            insertion_order: context.insertion_order,
+            id: context.id,
+            name: context.name,
+            status: context.status,
+            scope_type: context.scope_type,
+        });
+        for pair in &mut matches[start..=end] {
+            match label.scope_type.as_str() {
+                "chapter" => choose_preferred_label(&mut pair.chapter, &label),
+                "scene" | "selection" => choose_preferred_label(&mut pair.scene, &label),
                 _ => {}
             }
         }
-
-        let mut labels = SegmentWorkContextLabels::default();
-
-        if let Some(label) = chapter_match {
-            labels.chapter_context_id = Some(label.id);
-            labels.chapter_context_name = Some(label.name);
-            labels.chapter_context_status = Some(label.status);
-        }
-
-        if let Some(label) = scene_match {
-            labels.scene_context_id = Some(label.id);
-            labels.scene_context_name = Some(label.name);
-            labels.scene_context_status = Some(label.status);
-            labels.scene_context_scope_type = Some(label.scope_type);
-        }
-
-        if labels.chapter_context_id.is_some() || labels.scene_context_id.is_some() {
-            labels_by_segment_id.insert(segment.id.clone(), labels);
-        }
     }
-
-    Ok(labels_by_segment_id)
+    matches
 }
 
 fn load_segment_order_info(
@@ -1111,15 +1106,15 @@ fn work_context_range(
 }
 
 fn choose_preferred_label(
-    current: &mut Option<MatchedWorkContextLabel>,
-    candidate: MatchedWorkContextLabel,
+    current: &mut Option<Rc<MatchedWorkContextLabel>>,
+    candidate: &Rc<MatchedWorkContextLabel>,
 ) {
     let should_replace = current.as_ref().is_none_or(|existing| {
-        work_context_label_sort_key(&candidate) < work_context_label_sort_key(existing)
+        work_context_label_sort_key(candidate) < work_context_label_sort_key(existing)
     });
 
     if should_replace {
-        *current = Some(candidate);
+        *current = Some(candidate.clone());
     }
 }
 

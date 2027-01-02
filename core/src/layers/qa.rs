@@ -1,5 +1,6 @@
 mod checkers;
 pub(crate) mod engine;
+pub(crate) mod project;
 pub(crate) use engine::QaConfiguration;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -423,27 +424,65 @@ fn saved_state(status: &str) -> &'static str {
     }
 }
 
+impl CurrentQaRequest {
+    fn configuration(&self) -> Result<(QaRules, QaConfiguration), ApiError> {
+        if self.rules.is_some() && self.qa_config.is_some() {
+            return Err(ApiError::bad_request(
+                "validation_error",
+                "choose rules or qaConfig, not both",
+            ));
+        }
+        let legacy = self.rules.clone().unwrap_or_default();
+        let config = effective_configuration(self.qa_config.as_ref(), &legacy)?;
+        Ok((legacy, config))
+    }
+}
+
+fn target_limit() -> ApiError {
+    ApiError::bad_request(
+        "qa_target_limit",
+        "QA supports at most 500 targets; select a smaller range",
+    )
+}
+
+fn state_changed() -> ApiError {
+    ApiError::conflict(
+        "qa_state_changed",
+        "Project data changed during QA; retry manually",
+    )
+}
+
+fn check_saved(
+    target: &QaTarget,
+    text: Option<&str>,
+    state: &'static str,
+    config: &QaConfiguration,
+) -> QaSegment {
+    let mut row = engine::check_target(target, text, config);
+    if state != "available" {
+        row.set_state(state);
+    }
+    row
+}
+
 pub(crate) fn check_current(request: CurrentQaRequest) -> Result<QaReport, ApiError> {
-    check_current_with_preview(request, build_context_preview)
+    if request.segment_ids.is_none() {
+        project::single_batch(request)
+    } else {
+        check_current_with_preview(request, build_context_preview)
+    }
 }
 
 pub(crate) fn check_current_with_preview(
     request: CurrentQaRequest,
     preview: impl FnOnce(ContextPreviewRequest) -> Result<ContextPreviewResponse, ApiError>,
 ) -> Result<QaReport, ApiError> {
-    if request.rules.is_some() && request.qa_config.is_some() {
-        return Err(ApiError::bad_request(
-            "validation_error",
-            "choose rules or qaConfig, not both",
-        ));
-    }
-    let legacy = request.rules.clone().unwrap_or_default();
-    let configuration = effective_configuration(request.qa_config.as_ref(), &legacy)?;
+    let (legacy, configuration) = request.configuration()?;
     validate_project_configuration(&request.project_path, &configuration)?;
     if let Some(ids) = &request.segment_ids {
         let unique: HashSet<_> = ids.iter().collect();
         if ids.is_empty()
-            || ids.len() > 500
+            || ids.len() > project::BATCH_SIZE
             || unique.len() != ids.len()
             || ids.iter().any(|id| id.trim().is_empty())
         {
@@ -494,11 +533,8 @@ pub(crate) fn check_current_with_preview(
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         .map_err(|_| ApiError::bad_request("invalid_project_db", "failed to read QA targets"))?;
-    if records.len() > 500 {
-        return Err(ApiError::bad_request(
-            "qa_target_limit",
-            "QA supports at most 500 targets; select a smaller range",
-        ));
+    if records.len() > project::BATCH_SIZE {
+        return Err(target_limit());
     }
     if request
         .segment_ids
@@ -572,10 +608,7 @@ pub(crate) fn check_current_with_preview(
         }
     }
     if data_version()? != initial_version {
-        return Err(ApiError::conflict(
-            "qa_state_changed",
-            "Project data changed during QA; retry manually",
-        ));
+        return Err(state_changed());
     }
     let segments = records
         .iter()
@@ -587,12 +620,12 @@ pub(crate) fn check_current_with_preview(
                 names: names.remove(id).unwrap_or_default(),
                 dialogue: needs_dialogues.then(|| dialogues.remove(id).unwrap_or_default()),
             };
-            let mut row = engine::check_target(&target, text.as_deref(), &configuration);
-            let state = saved_state(status);
-            if state != "available" {
-                row.set_state(state);
-            }
-            row
+            check_saved(
+                &target,
+                text.as_deref(),
+                saved_state(status),
+                &configuration,
+            )
         })
         .collect();
     Ok(report_configured(

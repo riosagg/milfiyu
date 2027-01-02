@@ -6,13 +6,13 @@ Translate stories and game dialogue on Windows with the speaker, listener and sc
 
 ## Install on Windows x64
 
-Version 0.2.0 is a preview. Try the sample below first and keep your original files safe. The installer includes the desktop app and its local Core process. You can start without developer tools, an AI model or an account.
+Version 0.3.0 is a preview. Try the sample below first and keep your original files safe. The installer includes the desktop app and its local Core process. You can start without developer tools, an AI model or an account.
 
-1. When both files are available, on the official MILFIYU GitHub repository, open **Releases** and select 0.2.0. Under **Assets**, download `Milfiyu_0.2.0_x64-setup.exe` and `SHA256SUMS.txt` to one folder.
+1. Open the [MILFIYU v0.3.0 release](https://github.com/riosagg/milfiyu/releases/tag/v0.3.0). Under **Assets**, download `Milfiyu_0.3.0_x64-setup.exe` and `SHA256SUMS.txt` to one folder.
 2. Open PowerShell in that folder. Compare all 64 characters of the result below with the value in the release notes and the entry for the installer in `SHA256SUMS.txt`. Letter case does not matter.
 
    ```powershell
-   (Get-FileHash -LiteralPath .\Milfiyu_0.2.0_x64-setup.exe -Algorithm SHA256).Hash
+   (Get-FileHash -LiteralPath .\Milfiyu_0.3.0_x64-setup.exe -Algorithm SHA256).Hash
    ```
 
 3. **This installer is unsigned.** Windows may show a [SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) or unknown publisher warning. A matching [file hash](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-filehash) checks file contents. It cannot establish who published the file. Stop if you cannot verify the source or hash, the values differ or your device blocks the installer. Keep device protection enabled.
@@ -31,7 +31,7 @@ I'll bring the map.
 
 1. On the **Dashboard**, select **New project**. Enter “North Gate” as the title. Choose English as the source language and Japanese as the target. Select a parent folder, check the resulting path and select **Create**.
 2. In **Import**, choose TXT, select `gate.txt` and click **Import TXT**. **Segments** should show two rows in the original order.
-3. In , select the first row. **In the v0.2.0 release, Save changes clears the translation if the status is Untranslated.** Enter `北門で待っていてください。` in **Translation** and click **Mark as reviewed**. Repeat for the second row with `地図は私が持っていきます。`.
+3. In **Review**, select the first row. Enter `北門で待っていてください。` in **Translation** and click **Mark as reviewed**. Repeat for the second row with `地図は私が持っていきます。`.
 4. In **Export**, choose CSV and **Reviewed only**. Click **Run preview**. Once you see two eligible rows, click **Export CSV**. Open the file in the project's `exports` folder and check that both translations appear in order.
 
 **Zero eligible rows?** Check the text and status in Review. “Reviewed only” includes the statuses “Reviewed” and “Manual fixed”.
@@ -49,7 +49,9 @@ Imagine Mina speaking politely to her senior colleague Kai.
 
 In **Segments**, check the rows. Under **Normal translation**, click **Calculate estimate** and expand **Layer routing audit (no translation call)**. Compare the shared references with the instructions for each line. For instance, the gate name belongs to row one. Calculating an estimate does not call the model.
 
-Open **Translation QA (read-only)**, choose **Check applicable mandatory terms** or **Check for kanji**, then click **Add check**. Use **Apply to checked rows** to limit a rule. Click **Recheck saved translations against current settings**. Project-wide QA covers up to 500 rows. For larger projects, use **Checked rows only** in smaller groups. QA leaves the text untouched. Review the meaning, omissions and tone yourself.
+In **Translation QA (read-only)**, choose a rule such as **Check applicable mandatory terms** and click **Add check**. Select **Entire project** and click **Recheck saved translations against current settings** to check the full project, including works longer than 500 rows. **Checked rows only** still accepts up to 500 rows per check.
+
+Click **Stop** to see results received so far and the number of rows remaining. Restarting begins at the first row. Open **Breakdown by rule** to see which checks could not run. QA leaves the text untouched. In **Review**, search source text or saved translations across the project to check wording, meaning and tone.
 
 For Japanese translations, add **Check 「」 across dialogue segments**. Save the text and recheck all rows of each passage together. The check uses paired “…” or 「…」 in the source to identify a passage. Selecting only part of a passage leaves it unchecked.
 
@@ -74,7 +76,7 @@ Import the same text into a fresh project so you can try an untranslated row. Su
 - Depending on settings, a request can include surrounding lines, characters, relationships, glossary entries and scene notes. Shared context can travel with a batch even when instructions apply to individual rows. For local work, use a local endpoint and model that do not forward requests elsewhere.
 - API keys stay in memory for the session. **Save API settings** can retain the endpoint and model name. Re-enter your key after restart. Keep credentials out of URLs. MILFIYU does not persist raw provider responses.
 - Closing MILFIYU leaves your model server running. The server decides when to stop generation after a disconnect. If a request stays active, check whether an API relay is keeping the connection open.
-- Before opening an older project in 0.2.0, close the app, copy the entire project folder and use **Open project** on the copy. Keep manuscripts and exports separately.
+- Before opening an older project in 0.3.0, close the app, copy the entire project folder and use **Open project** on the copy. Keep manuscripts and exports separately.
 - Use the translation history in **Review** to recover a previous translation. For a project backup, verify it on the **Dashboard** and restore it to a separate folder. Automatic backups are opt-in for each project.
 - Older development databases have no automatic migration or repair. If one fails to open, preserve it and import your source into a fresh project. This will not transfer prior translations or settings.
 

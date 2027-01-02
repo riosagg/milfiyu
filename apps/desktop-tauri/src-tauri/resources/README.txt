@@ -1,4 +1,4 @@
-MILFIYU 0.2.0  |  Windows x64  |  Public Preview
+MILFIYU 0.3.0  |  Windows x64  |  Public Preview
 日本語の後に英語の案内があります。English follows Japanese.
 
 日本語
@@ -11,12 +11,12 @@ AI は任意です。開発ツールやモデルを別途入れなくても手�
 
 配布元とインストール
 --------------------
-公式 GitHub の Releases で 0.2.0 を開き、Assets から次の2点を取得します。
-  Milfiyu_0.2.0_x64-setup.exe
+公式 GitHub の Releases で 0.3.0 を開き、Assets から次の2点を取得します。
+  Milfiyu_0.3.0_x64-setup.exe
   SHA256SUMS.txt
 実行前に、両方を保存したフォルダーで PowerShell を開きます。
 
-  (Get-FileHash -LiteralPath .\Milfiyu_0.2.0_x64-setup.exe -Algorithm SHA256).Hash
+  (Get-FileHash -LiteralPath .\Milfiyu_0.3.0_x64-setup.exe -Algorithm SHA256).Hash
 
 64桁の値をリリース本文と SHA256SUMS.txt のインストーラーの値と照合します。
 値が一致しても発行元は証明できません。
@@ -76,6 +76,10 @@ AI 翻訳のプレビューでも、保存前に原文を接続先に送りま�
   再検査できます。日本語訳には「複数行の会話でかぎ括弧を照合」も使えます。
   台詞の最初から最後までを含めて再検査してください。訳文は変わりません。
   意味や口調は人が確認してください。
+・「レビュー」では、ページをまたいで原文と保存した訳文を検索できます。
+  「翻訳QA」で「プロジェクト全件」を選ぶと、500行を超える作品も検査できます。
+  停止すると受け取った分の結果が残ります。再検査は先頭から始まります。
+  「チェックした行のみ」は1回500行までです。
 
 保存・バックアップ・問い合わせ
 ------------------------------
@@ -106,15 +110,15 @@ without an AI account, a model or development tools.
 
 Download and install
 --------------------
-Open version 0.2.0 under Releases on the official MILFIYU GitHub repository.
+Open version 0.3.0 under Releases on the official MILFIYU GitHub repository.
 Download both assets to the same folder.
 
-  Milfiyu_0.2.0_x64-setup.exe
+  Milfiyu_0.3.0_x64-setup.exe
   SHA256SUMS.txt
 
 Before running the installer, open PowerShell there and run
 
-  (Get-FileHash -LiteralPath .\Milfiyu_0.2.0_x64-setup.exe -Algorithm SHA256).Hash
+  (Get-FileHash -LiteralPath .\Milfiyu_0.3.0_x64-setup.exe -Algorithm SHA256).Hash
 
 Match all 64 characters against the release notes and the installer entry in
 SHA256SUMS.txt. A match cannot establish who published the file.
@@ -175,6 +179,10 @@ before you save anything. Check permission and costs first.
   saved translations for kanji or mandatory terms. For Japanese, add Check 「」
   across dialogue segments and include every row of the passage in the recheck.
   Review meaning and tone yourself.
+* Search source text and saved translations across all pages in Review.
+  In Translation QA, choose Entire project to check more than 500 rows.
+  Stop keeps the results received so far. Restart begins at the first row.
+  Checked rows only is limited to 500 rows per request.
 
 Storage, backup and support
 ---------------------------

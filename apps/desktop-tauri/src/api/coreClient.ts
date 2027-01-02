@@ -1,6 +1,7 @@
 import { logDiagnostic, safeUrlHostPort, warnDiagnostic } from "../lib/safeDiagnostics";
 import { isTauriRuntime, readTauriCoreConnection } from "../tauriCore";
 import { isTranslationQaReport, optionalExecutionQa, optionalRunExecutionQa, matchesQaSelection, omitUnverifiableLegacyQa, isQaCheckers, type CoreQaConfiguration, type CoreQaChecker, type CoreQaReport, type CoreQaRules, type CoreCurrentQaRequest } from "./translationQa";
+import { isProjectQaStart, isProjectQaStep, type ProjectQaPosition } from "./translationQa";
 export type { CoreQaReport, CoreQaRules, CoreCurrentQaRequest, CoreQaConfiguration, CoreQaChecker } from "./translationQa";
 
 export type CoreClientConfig = {
@@ -2384,6 +2385,85 @@ export async function checkTranslationQa(config: CoreClientConfig, request: Core
   return body;
 }
 
+export type CoreProjectQaProgress = Pick<ProjectQaPosition, "phase" | "offset" | "total" | "done"> & {
+  processed: number;
+};
+
+export type CoreProjectQaSession = {
+  readonly progress: CoreProjectQaProgress;
+  step(): Promise<CoreProjectQaProgress & { report?: CoreQaReport }>;
+  close(): Promise<void>;
+};
+
+export async function startProjectQa(
+  config: CoreClientConfig, request: { projectPath: string; qaConfig: CoreQaConfiguration }
+): Promise<CoreProjectQaSession> {
+  // Keep the connection and rules that were in effect at start, even if the
+  // caller edits the form or switches projects while a request is in flight.
+  const connection = { baseUrl: config.baseUrl, token: config.token };
+  const qaConfig = structuredClone(request.qaConfig);
+  const post = (operation: "start" | "step" | "close", body: unknown) =>
+    requestJson(connection, `/api/projects/translation/qa/project/${operation}`, {
+      method: "POST", body: JSON.stringify(body)
+    });
+  const invalid = () => new CoreClientError("作品全体のQAの応答形式が不正です", "invalid_response");
+  const stopped = () => new CoreClientError("作品全体のQAは終了しました", "qa_session_closed");
+  const start = await post("start", { projectPath: request.projectPath, qaConfig }).catch(error => {
+    if (error instanceof CoreClientError && error.status === 404 && error.code === "not_found") {
+      throw new CoreClientError("作品全体のQAにはCoreの更新が必要です", "qa_unsupported", 404);
+    }
+    throw error;
+  });
+  if (!isProjectQaStart(start)) throw invalid();
+  let position: ProjectQaPosition = start;
+  const sessionId = start.sessionId;
+  const seen = new Set<string>();
+  let closed = start.done;
+  let pending = false;
+  function progress(): CoreProjectQaProgress {
+    const { phase, offset, total, done } = position;
+    return { phase, offset, total, done, processed: phase === "check" || done ? offset : 0 };
+  }
+  async function close() {
+    if (closed) return;
+    closed = true;
+    seen.clear();
+    const result = await post("close", { sessionId });
+    if (!isRecord(result) || result.closed !== true) throw invalid();
+  }
+  return {
+    get progress() { return progress(); },
+    close,
+    async step() {
+      if (closed) throw stopped();
+      if (pending) throw new CoreClientError("作品全体のQAを実行中です", "qa_busy");
+      pending = true;
+      try {
+        const response = await post("step", { sessionId, cursor: position.cursor });
+        if (closed) throw stopped();
+        if (!isProjectQaStep(response, position, qaConfig, seen)) throw invalid();
+        const { report, ...next } = response;
+        position = next;
+        if (next.done) {
+          closed = true;
+          seen.clear();
+        } else {
+          for (const row of report?.segments ?? []) seen.add(row.segmentId);
+        }
+        return { ...progress(), report };
+      } catch (error) {
+        if (closed) throw stopped();
+        // Never replay a step with an unknown outcome. Preserve the original
+        // failure if cleanup fails too. Core also expires abandoned sessions.
+        void close().catch(() => {});
+        throw error;
+      } finally {
+        pending = false;
+      }
+    }
+  };
+}
+
 export async function createCharacter(
   config: CoreClientConfig,
   request: CoreCharacterCreateRequest
@@ -2837,6 +2917,108 @@ export async function deleteWorkContext(
   return body;
 }
 
+export type ReviewSearchFilters = {
+  text?: string;
+  textTarget?: "both" | "source" | "translation";
+  status?: CoreTranslationStatus;
+  speakerId?: string;
+  speakerUnset?: boolean;
+  listenerId?: string;
+  listenerUnset?: boolean;
+  chapterContextId?: string;
+  chapterUnset?: boolean;
+  sceneContextId?: string;
+  sceneUnset?: boolean;
+  tag?: string;
+  tagUnset?: boolean;
+  sourceFormat?: string;
+  sourceFormatUnset?: boolean;
+};
+
+type ReviewChoice = { id: string; label: string };
+export type ReviewSearchOptions = {
+  characters: ReviewChoice[];
+  chapters: ReviewChoice[];
+  scenes: (ReviewChoice & { scopeType: "scene" | "selection" })[];
+  tags: string[];
+  formats: string[];
+};
+
+type SearchRequest = {
+  projectPath: string;
+  filters: ReviewSearchFilters;
+  offset: number;
+  limit: number;
+  anchorSegmentId?: string;
+  includeOptions: boolean;
+};
+
+type ReviewSearchResult = {
+  translations: (CoreTranslationDto & {
+    inputRevision: number;
+    translationRevision: number;
+    reviewMeta: {
+      chapterContextId: string | null;
+      sceneContextId: string | null;
+      tags: string[];
+      formats: string[];
+    };
+  })[];
+  total: number;
+  projectTotal: number;
+  offset: number;
+  nextSegmentId?: string;
+  options?: ReviewSearchOptions;
+};
+
+function validChoices(values: unknown, scenes = false): boolean {
+  return Array.isArray(values) && values.every(v => isRecord(v) && typeof v.id === "string" &&
+    v.id.trim() && typeof v.label === "string" && (!scenes || v.scopeType === "scene" || v.scopeType === "selection")) &&
+    new Set(values.map(v => v.id)).size === values.length;
+}
+
+function validSearchValues(values: unknown): boolean {
+  return Array.isArray(values) && values.every(v => typeof v === "string" && v.trim()) && new Set(values).size === values.length;
+}
+
+function validReviewSearch(body: unknown, request: SearchRequest): body is ReviewSearchResult {
+  if (!isRecord(body) || !validRevision(body.projectTotal) || !validRevision(body.total) ||
+      !validRevision(body.offset) || body.total > body.projectTotal || body.offset > Math.max(0, body.total - 1) ||
+      !Array.isArray(body.translations) || body.translations.length !== Math.min(request.limit, body.total - body.offset)) return false;
+  const { options, translations } = body;
+  if (request.includeOptions || options !== undefined) {
+    if (!isRecord(options) || !validChoices(options.characters) || !validChoices(options.chapters) ||
+        !validChoices(options.scenes, true) || !validSearchValues(options.tags) || !validSearchValues(options.formats)) return false;
+  }
+  const ids = new Set<string>();
+  for (const row of translations) {
+    if (!isRecord(row) || !isCoreTranslation(row) || !row.segmentId.trim() || ids.has(row.segmentId) ||
+        !validRevision(row.inputRevision) || !validRevision(row.translationRevision) ||
+        !validRevision(row.displayOrder) || !validRevision(row.importOrder)) return false;
+    ids.add(row.segmentId);
+    const meta = "reviewMeta" in row ? row.reviewMeta : null;
+    if (!isRecord(meta) || ![meta.chapterContextId, meta.sceneContextId].every(v => v === null || (typeof v === "string" && v.trim())) ||
+        !validSearchValues(meta.tags) || !validSearchValues(meta.formats)) return false;
+  }
+  const hasNext = body.offset + translations.length < body.total;
+  const next = body.nextSegmentId;
+  if (hasNext ? typeof next !== "string" || !next.trim() || ids.has(next) : next !== undefined) return false;
+  const expected = request.offset < body.total ? request.offset :
+    Math.floor(Math.max(0, body.total - 1) / request.limit) * request.limit;
+  return request.anchorSegmentId && ids.has(request.anchorSegmentId)
+    ? body.offset % request.limit === 0 : body.offset === expected;
+}
+
+export async function searchTranslations(config: CoreClientConfig, request: SearchRequest): Promise<ReviewSearchResult> {
+  const body = await requestJson(config, "/api/projects/translations/search", {
+    method: "POST", body: JSON.stringify(request)
+  });
+  if (!validReviewSearch(body, request)) {
+    throw new CoreClientError("Core APIの応答形式が不正です", "invalid_response");
+  }
+  return body;
+}
+
 export async function listTranslations(
   config: CoreClientConfig,
   request: CoreTranslationListRequest
@@ -2902,8 +3084,7 @@ export async function restoreTranslation(
   const body: unknown = await requestJson(config, "/api/projects/translations/restore", {
     method: "POST", body: JSON.stringify(request)
   });
-  if (!isTranslationResponse(body) || body.translation.segmentId !== request.segmentId ||
-      !validRevision(body.translation.translationRevision)) {
+  if (!isTranslationWriteResponse(body, request)) {
     throw new CoreClientError("Invalid restored translation", "invalid_response");
   }
   return body;
@@ -2932,7 +3113,7 @@ export async function updateTranslation(
     throw normalizeTranslationError(error);
   }
 
-  if (!isTranslationResponse(body)) {
+  if (!isTranslationWriteResponse(body, request)) {
     throw new CoreClientError("Core APIの応答形式が不正です", "invalid_response");
   }
 
@@ -3278,7 +3459,7 @@ function isQueuedReadOnlyRequest(path: string, init: CoreRequestInit): boolean {
     return false;
   }
 
-  return path === "/api/projects/dashboard/summary" || path.endsWith("/list");
+  return path === "/api/projects/dashboard/summary" || path === "/api/projects/translations/search" || path.endsWith("/list");
 }
 
 function classifyRequestKind(path: string): CoreRequestKind {
@@ -3290,7 +3471,7 @@ function classifyRequestKind(path: string): CoreRequestKind {
     return "background";
   }
 
-  if (path.endsWith("/list")) {
+  if (path === "/api/projects/translations/search" || path.endsWith("/list")) {
     return "auxiliary";
   }
 
@@ -3641,8 +3822,16 @@ function isTranslationListResponse(value: unknown): value is CoreTranslationList
   );
 }
 
-function isTranslationResponse(value: unknown): value is CoreTranslationResponse {
-  return isRecord(value) && isCoreTranslation(value.translation);
+function isTranslationWriteResponse(
+  value: unknown,
+  request: Pick<CoreTranslationUpdateRequest, "segmentId" | "expectedInputRevision" | "expectedRevision">
+): value is CoreTranslationResponse {
+  if (!isRecord(value) || !isCoreTranslation(value.translation)) return false;
+  const saved = value.translation;
+  // A translation write cannot change the input. Identical saves may keep the same revision.
+  return saved.segmentId === request.segmentId &&
+    validRevision(saved.inputRevision) && saved.inputRevision === request.expectedInputRevision &&
+    validRevision(saved.translationRevision) && saved.translationRevision >= request.expectedRevision;
 }
 
 function isExportPreviewResponse(value: unknown): value is CoreExportPreviewResponse {

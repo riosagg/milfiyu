@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { checkTranslationQa, listQaCheckers, CoreClientError, type CoreQaReport, type CoreQaConfiguration, type CoreQaChecker } from "../api/coreClient";
-import type { CoreClientConfig } from "../api/coreClient";
+import { checkTranslationQa, startProjectQa, listQaCheckers, CoreClientError, type CoreQaReport, type CoreQaConfiguration, type CoreQaChecker } from "../api/coreClient";
+import type { CoreClientConfig, CoreProjectQaProgress, CoreProjectQaSession } from "../api/coreClient";
+import { projectQaSummary, type ProjectQaResult } from "../lib/translationQa";
 import { useI18n, type I18nKey } from "../i18n";
 
 const reasonKeys: Record<string, I18nKey> = {
@@ -50,6 +51,11 @@ function NameAliases({ pairs, busy, onChange }: {
   </details>;
 }
 
+function release(session: CoreProjectQaSession) {
+  // Invalidate the UI immediately. Core expires abandoned sessions if close fails.
+  void session.close().catch(() => {});
+}
+
 type Props = {
   connection: CoreClientConfig; projectPath: string; enabled: boolean; busy: boolean;
   selectedIds: string[]; rowsRevision: unknown; revision: number;
@@ -62,7 +68,13 @@ export function TranslationQaPanel({ connection, projectPath, enabled, busy, sel
   const [opened, setOpened] = useState(false);
   const [current, setCurrent] = useState<CoreQaReport | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<I18nKey | null>(null);
+  const [progress, setProgress] = useState<CoreProjectQaProgress | null>(null);
+  const [projectResult, setProjectResult] = useState<ProjectQaResult | null>(null);
+  const activeProject = useRef<{
+    session: CoreProjectQaSession;
+    summary: ReturnType<typeof projectQaSummary>;
+  } | null>(null);
   const [checkers, setCheckers] = useState<CoreQaChecker[]>([]);
   const [catalogError, setCatalogError] = useState(false);
   const [catalogRevision, setCatalogRevision] = useState(0);
@@ -79,8 +91,17 @@ export function TranslationQaPanel({ connection, projectPath, enabled, busy, sel
   const targetKey = scope === "selected" ? selectedIds.join("\0") : "project";
   const configurationKey = JSON.stringify(configuration);
   useLayoutEffect(() => {
-    sequence.current++; setCurrent(null); setLoading(false); setError("");
-    return () => { sequence.current++; };
+    sequence.current++;
+    setCurrent(null);
+    setProjectResult(null);
+    setProgress(null);
+    setLoading(false);
+    setError(null);
+    return () => {
+      sequence.current++;
+      if (activeProject.current) release(activeProject.current.session);
+      activeProject.current = null;
+    };
   }, [projectPath, connection.baseUrl, connection.token, enabled, busy, rowsRevision, revision, scope, targetKey, configurationKey]);
   const setApplication = (id: string, selected: boolean) => {
     if (selected && !selectedIds.length) return;
@@ -92,18 +113,70 @@ export function TranslationQaPanel({ connection, projectPath, enabled, busy, sel
     do { id = `qa-${++nextRule.current}`; } while (configuration.rules.some(r => r.id === id));
     onConfigurationChange({rules:[...configuration.rules,{id,checker:newChecker,parameters:{}}], applications:[...configuration.applications,{ruleId:id,scope:{type:"targets"}}]});
   };
+  const stop = () => {
+    ++sequence.current;
+    const active = activeProject.current;
+    activeProject.current = null;
+    setLoading(false);
+    setProgress(null);
+    if (active) {
+      setProjectResult(active.summary.finish(true));
+      release(active.session);
+    } else {
+      // Start may still be outstanding. Its late response is closed below.
+      setError("qa.stoppedBeforeStart");
+    }
+  };
+
   const run = async () => {
     if (!enabled || busy || loading || (scope === "selected" && !selectedIds.length)) return;
-    const request = ++sequence.current; setCurrent(null); setLoading(true); setError("");
+    const request = ++sequence.current;
+    setCurrent(null);
+    setProjectResult(null);
+    setProgress(null);
+    setLoading(true);
+    setError(null);
     try {
-      const result = await checkTranslationQa(connection, { projectPath, segmentIds: scope === "selected" ? [...selectedIds] : undefined, qaConfig: configuration });
-      if (sequence.current === request) setCurrent(result);
-    } catch (cause) {
-      if (sequence.current === request) {
-        const key = cause instanceof CoreClientError && cause.code === "qa_target_limit" ? "qa.limit" : cause instanceof CoreClientError && cause.code === "qa_state_changed" ? "qa.changed" : "qa.failed";
-        setError(t(key));
+      if (scope === "selected") {
+        if (selectedIds.length > 500) {
+          setError("qa.limit");
+          return;
+        }
+        const result = await checkTranslationQa(connection, { projectPath, segmentIds: [...selectedIds], qaConfig: configuration });
+        if (sequence.current === request) setCurrent(result);
+        return;
       }
-    } finally { if (sequence.current === request) setLoading(false); }
+      const session = await startProjectQa(connection, { projectPath, qaConfig: configuration });
+      if (sequence.current !== request) {
+        release(session);
+        return;
+      }
+      const summary = projectQaSummary(session.progress.total, configuration);
+      activeProject.current = { session, summary };
+      setProgress(session.progress);
+      while (!session.progress.done) {
+        const step = await session.step();
+        if (sequence.current !== request) return;
+        if (step.report) summary.append(step.report);
+        setProgress(session.progress);
+      }
+      setProjectResult(summary.finish(false));
+    } catch (cause) {
+      if (sequence.current !== request) return;
+      const code = cause instanceof CoreClientError ? cause.code : "";
+      setError(code === "qa_state_changed" ? "qa.changed"
+        : code === "qa_unsupported" ? "qa.upgrade"
+        : code === "qa_session_not_found" ? "qa.expired"
+        : code === "qa_busy" ? "qa.busy"
+        : code === "qa_target_limit" ? "qa.limit" : "qa.failed");
+    } finally {
+      if (sequence.current === request) {
+        if (activeProject.current) release(activeProject.current.session);
+        activeProject.current = null;
+        setProgress(null);
+        setLoading(false);
+      }
+    }
   };
   return <details className="translation-qa" onToggle={event => setOpened(event.currentTarget.open)}>
     <summary>{t("qa.title")}</summary>
@@ -140,19 +213,76 @@ export function TranslationQaPanel({ connection, projectPath, enabled, busy, sel
         <select className="select" aria-label={t("qa.scope")} disabled={busy} value={scope} onChange={e => setScope(e.target.value)}>
           <option value="project">{t("qa.project")}</option><option value="selected">{t("qa.selected")}</option>
         </select>
-        <button type="button" disabled={!enabled || busy || loading || (scope === "selected" && !selectedIds.length)} onClick={() => void run()}>{t(loading ? "qa.loading" : "qa.runCurrent")}</button>
+        <button type="button" disabled={!enabled || busy || loading || (scope === "selected" && !selectedIds.length)} onClick={() => void run()}>
+          {t(loading ? "qa.loading" : projectResult?.stopped ? "qa.restart" : "qa.runCurrent")}
+        </button>
+        {loading && scope === "project" && <button type="button" onClick={stop}>{t("qa.stop")}</button>}
       </div>
-      {error ? <p role="alert">{error}</p> : null}
-      {current ? <QaReportView report={current} checkers={checkers} /> : <p className="muted small">{t("qa.manual")}</p>}
+      {loading && scope === "project" && <ProjectProgress progress={progress} />}
+      {error && <p role="alert">{t(error)}</p>}
+      {projectResult && <ProjectResult result={projectResult} checkers={checkers} />}
+      {current && <QaReportView report={current} checkers={checkers} />}
+      {!loading && !projectResult && !current && !error && <p className="muted small">{t("qa.manual")}</p>}
       {execution ? <QaReportView report={execution} checkers={checkers} /> : <p className="muted small">{t("qa.noExecution")}</p>}
     </div>
   </details>;
 }
 
-export function QaReportView({ report, checkers = [] }: { report: CoreQaReport; checkers?: CoreQaChecker[] }) {
+function ProjectProgress({ progress }: { progress: CoreProjectQaProgress | null }) {
+  const { t } = useI18n();
+  const label = !progress ? t("qa.starting")
+    : t(progress.phase === "source" ? "qa.preparingSource"
+      : progress.phase === "dialogue" ? "qa.preparingDialogue" : "qa.checking",
+      { count: progress.offset, total: progress.total });
+  return <div className="qa-progress">
+    <span role="status">{label}</span>
+    <progress aria-label={label} max={progress?.total || 1} value={progress?.offset} />
+  </div>;
+}
+
+function ProjectResult({ result, checkers }: { result: ProjectQaResult; checkers: CoreQaChecker[] }) {
   const { t, language } = useI18n();
-  const [page, setPage] = useState(0);
-  useEffect(() => setPage(0), [report]);
+  const { total, stopped, pending, counts, rows, coverage, generatedAt } = result;
+  const label = t("qa.currentBasis");
+  return <section className="qa-report" aria-label={label}>
+    <h3>{label}</h3>
+    <p className={stopped ? "qa-stopped" : undefined} role="status">
+      <strong>{t(stopped ? "qa.stopped" : "qa.finished", { count: counts.processed, total, pending })}</strong>
+    </p>
+    {stopped && <p className="muted small">{t("qa.restartHint")}</p>}
+    {!total && <p>{t("qa.empty")}</p>}
+    {counts.processed > 0 && <>
+      {generatedAt && <QaTime value={generatedAt} />}
+      <p className="human-note-copy">{t("qa.currentNote")}</p>
+      <p>{t("qa.projectCounts", counts)}</p>
+      <p>{t("qa.findings", { findings: counts.findings, terms: counts.terms })}</p>
+      {!coverage.length ? <p>{t("qa.noRules")}</p> : <>
+        <p>{t("qa.uncheckedRows", { count: counts.unchecked })}</p>
+        <details className="qa-coverage">
+          <summary>{t("qa.ruleBreakdown", { count: coverage.length })}</summary>
+          {coverage.map((rule, index) => {
+            const checker = checkers.find(c => c.id === rule.checker);
+            return <div key={rule.id}>
+              <strong>{index + 1}. {checker ? checker.label[language] : t("qa.unknownChecker")}</strong>
+              <p className="small">{t("qa.ruleCounts", rule)}</p>
+            </div>;
+          })}
+        </details>
+      </>}
+      <QaRows rows={rows} original={rows} checkers={checkers} />
+    </>}
+  </section>;
+}
+
+function QaTime({ value }: { value: string }) {
+  const { t, language } = useI18n();
+  const generated = new Date(value.startsWith("unix:") ? Number(value.slice(5)) * 1000 : value);
+  const timestamp = Number.isNaN(generated.getTime()) ? "—" : generated.toLocaleString(language === "ja" ? "ja-JP" : "en-US");
+  return <p className="muted small">{t("qa.generated", { time: timestamp })}</p>;
+}
+
+export function QaReportView({ report, checkers = [] }: { report: CoreQaReport; checkers?: CoreQaChecker[] }) {
+  const { t } = useI18n();
   const c = report.completion;
   const rows = report.segments.filter(row => (row.state !== "available" && row.state !== "skipped") || row.findings.length || row.ruleResults?.some(r=>r.status!=="checked"));
   // Keep findings ahead of rows with no applicable names or dialogue.
@@ -162,17 +292,13 @@ export function QaReportView({ report, checkers = [] }: { report: CoreQaReport; 
   const findings = report.segments.reduce((n, row) => n + row.findings.length, 0);
   const terms = report.segments.reduce((n, row) => n + row.checkedTermCount, 0);
   const label = t(report.basis === "current_settings" ? "qa.currentBasis" : "qa.executionBasis");
-  const generated = new Date(report.generatedAt.startsWith("unix:") ? Number(report.generatedAt.slice(5)) * 1000 : report.generatedAt);
-  const timestamp = Number.isNaN(generated.getTime()) ? "—" : generated.toLocaleString(language === "ja" ? "ja-JP" : "en-US");
-  const first = page * 25;
   const assessments = report.segments.flatMap(r=>r.ruleResults??[]);
   const checked = assessments.filter(r=>r.status==="checked").length;
   const outside = assessments.filter(r=>r.status==="not_applicable").length;
   const unchecked = assessments.length - checked - outside;
-  const stateKeys: Record<string, I18nKey> = { available: "qa.state.available", missing: "qa.state.missing", failed: "qa.state.failed", pending: "qa.state.pending", skipped: "qa.state.skipped", unverified: "qa.state.unverified" };
   return <section className="qa-report" aria-label={label}>
     <h3>{label}</h3>
-    <p className="muted small">{t("qa.generated", { time: timestamp })}</p>
+    <QaTime value={report.generatedAt} />
     <p className="human-note-copy">{t(report.basis === "current_settings" ? "qa.currentNote" : "qa.executionNote")}</p>
     <p className="muted small">{t(report.stage === "preview" ? "qa.stage.preview" : report.stage === "saved_run" ? "qa.stage.savedRun" : "qa.stage.savedCurrent")}</p>
     <p><strong>{t(c.status === "complete" ? "qa.complete" : "qa.incomplete")}</strong> — {t("qa.counts", { expected: c.expectedCount, available: c.availableCount, missing: c.missingCount, failed: c.failedCount, skipped: c.skippedCount, pending: c.pendingCount, unverified: c.unverifiedCount })}</p>
@@ -183,10 +309,23 @@ export function QaReportView({ report, checkers = [] }: { report: CoreQaReport; 
     </> : <><p className="muted small">{t("qa.snapshotRules", { kanji: t(report.rules.forbidKanji ? "qa.on" : "qa.off"), terms: t(report.rules.checkMandatoryTerms ? "qa.on" : "qa.off") })}</p><p>{t("qa.legacyCoverage")}</p></>}
     {c.duplicateSegmentIds.length || c.unexpectedSegmentIds.length ? <p role="alert">{t("qa.idMismatch", { duplicate: c.duplicateSegmentIds.length, unexpected: c.unexpectedSegmentIds.length })}</p> : null}
     {!c.expectedCount ? <p>{t("qa.empty")}</p> : null}
+    <QaRows rows={rows} original={report.segments} checkers={checkers} />
+  </section>;
+}
+
+function QaRows({ rows, original, checkers }: {
+  rows: CoreQaReport["segments"]; original: CoreQaReport["segments"]; checkers: CoreQaChecker[];
+}) {
+  const { t, language } = useI18n();
+  const [page, setPage] = useState(0);
+  useEffect(() => setPage(0), [original]);
+  const first = page * 25;
+  const stateKeys: Record<string, I18nKey> = { available: "qa.state.available", missing: "qa.state.missing", failed: "qa.state.failed", pending: "qa.state.pending", skipped: "qa.state.skipped", unverified: "qa.state.unverified" };
+  return <>
     {rows.slice(first, first + 25).map(row => {
-      const position = report.segments.indexOf(row) + 1;
+      const position = row.displayOrderNumber ?? original.indexOf(row) + 1;
       return <div className="qa-row" key={row.segmentId}>
-        <strong>{t(row.displayOrderNumber === null ? "qa.targetNumber" : "qa.rowNumber", { number: row.displayOrderNumber ?? position })} — {t(stateKeys[row.state])}</strong>
+        <strong>{t(row.displayOrderNumber === null ? "qa.targetNumber" : "qa.rowNumber", { number: position })} — {t(stateKeys[row.state])}</strong>
         {row.findings.map((finding, index) => {
           let message = t("qa.genericFinding");
           if (finding.code === "character_glossary_conflict") {
@@ -215,5 +354,5 @@ export function QaReportView({ report, checkers = [] }: { report: CoreQaReport; 
       <button type="button" disabled={!page} onClick={() => setPage(p => p - 1)}>{t("qa.previous")}</button>
       <button type="button" disabled={first + 25 >= rows.length} onClick={() => setPage(p => p + 1)}>{t("qa.next")}</button>
     </div> : null}
-  </section>;
+  </>;
 }

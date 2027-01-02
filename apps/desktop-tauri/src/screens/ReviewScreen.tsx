@@ -1,15 +1,14 @@
 import { useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
   isCoreNetworkError,
-  listCharacters,
-  listSegments,
-  listTranslations,
+  searchTranslations,
+  type ReviewSearchFilters,
+  type ReviewSearchOptions,
   restoreTranslation,
   translationHistory,
   type TranslationHistoryEntry,
   updateTranslation,
   type CoreProjectDto,
-  type CoreSegmentDto,
   type CoreSourceRef,
   type CoreTranslationDto,
   type CoreTranslationStatus
@@ -17,18 +16,16 @@ import {
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { Panel } from "../components/Panel";
 import { ScreenHeader } from "../components/ScreenHeader";
-import { isFormatTag, normalizeFormatTag, visibleFormatTags, visibleSemanticTags } from "../components/SegmentTable";
 import { useI18n, type I18nKey } from "../i18n";
 import { formatShortId } from "../lib/displayIds";
-import { coreSegmentToRow, formatSegmentSceneLabel } from "../lib/segmentRows";
-import { logDiagnostic, safeErrorDetails, safePathLabel, warnDiagnostic } from "../lib/safeDiagnostics";
-import type { CoreConnectionConfig, SegmentRow } from "../types/ui";
+import { safePathLabel } from "../lib/safeDiagnostics";
+import type { CoreConnectionConfig } from "../types/ui";
 
 export type ReviewScreenHandle = { requestLeave: (proceed: () => void) => void };
 type ReviewPrompt =
   | { kind: "leave"; proceed: () => void }
   | { kind: "delete"; proceed?: () => void }
-  | { kind: "restore"; id: number }
+  | { kind: "restore"; entry: TranslationHistoryEntry }
   | { kind: "clear" };
 
 type ReviewScreenProps = {
@@ -50,6 +47,7 @@ type ReviewFilters = {
   listener: ReviewValueFilter;
   scene: ReviewValueFilter;
   search: string;
+  target: "source" | "translation" | "both";
   speaker: ReviewValueFilter;
   status: ReviewStatusFilter;
   tag: ReviewValueFilter;
@@ -59,7 +57,15 @@ type ReviewFilterOption = {
   label: string;
   value: ReviewValueFilter;
 };
-type ReviewLoadReason = "manual-reload" | "page" | "screen-or-status";
+type ReviewLoad = {
+  filters: ReviewFilters;
+  offset: number;
+  anchor?: string;
+  index?: number;
+  success?: string;
+  savedId?: string;
+  refreshOptions?: boolean;
+};
 
 const translationStatuses: CoreTranslationStatus[] = [
   "untranslated",
@@ -83,8 +89,6 @@ const textRequiredStatuses: CoreTranslationStatus[] = ["machine_translated", "re
 const REVIEW_FILTER_ALL: ReviewValueFilter = "__all";
 const REVIEW_FILTER_UNSET: ReviewValueFilter = "__unset";
 const REVIEW_PAGE_LIMIT = 50;
-const REVIEW_METADATA_CACHE_LIMIT = 1_000;
-const reviewFormatValues = ["txt", "markdown", "csv", "tsv", "po", "xliff_1_2", "xliff_2_0", "tbx", "tmx"];
 
 const defaultReviewFilters: ReviewFilters = {
   chapter: REVIEW_FILTER_ALL,
@@ -92,6 +96,7 @@ const defaultReviewFilters: ReviewFilters = {
   listener: REVIEW_FILTER_ALL,
   scene: REVIEW_FILTER_ALL,
   search: "",
+  target: "both",
   speaker: REVIEW_FILTER_ALL,
   status: "all",
   tag: REVIEW_FILTER_ALL
@@ -111,33 +116,49 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
   const projectPath = coreConnection.projectPath.trim();
   const isProjectOpen = Boolean(currentProject && currentProject.projectPath === projectPath);
   const [translations, setTranslations] = useState<CoreTranslationDto[]>([]);
-  const [characterNameById, setCharacterNameById] = useState<Map<string, string>>(new Map());
-  const [reviewRowsBySegmentId, setReviewRowsBySegmentId] = useState<Map<string, SegmentRow>>(new Map());
+  const [options, setOptions] = useState<ReviewSearchOptions | null>(null);
+  const [applied, setApplied] = useState(defaultReviewFilters);
+  const [projectTotal, setProjectTotal] = useState<number | null>(null);
+  const displayOptions = useMemo(() => options && reviewDisplayOptions(t, options), [t, options]);
+  const characterNameById = useMemo(() => new Map(displayOptions?.characters.map(v => [v.id, v.label])), [displayOptions]);
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
+  const selectedRow = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const row = selectedRow.current;
+    const list = row?.parentElement;
+    if (!row || !list) return;
+    // Reveal the restored selection without moving the entire editor or stealing focus.
+    const bounds = list.getBoundingClientRect();
+    const item = row.getBoundingClientRect();
+    if (item.top < bounds.top) list.scrollTop += item.top - bounds.top;
+    else if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
+  }, [selectedSegmentId, translations]);
   const [draftText, setDraftText] = useState("");
   const [draftStatus, setDraftStatus] = useState<CoreTranslationStatus>("untranslated");
   const [prompt, setPrompt] = useState<ReviewPrompt | null>(null);
   const [isLoading, setIsLoading] = useState(false);
-  const [isReviewPageLoading, setIsReviewPageLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [advanceAfterSave, setAdvanceAfterSave] = useState(true);
   const [reviewTotal, setReviewTotal] = useState(0);
-  const [reviewLimit, setReviewLimit] = useState(REVIEW_PAGE_LIMIT);
+  const reviewLimit = REVIEW_PAGE_LIMIT;
   const [reviewOffset, setReviewOffset] = useState(0);
+  const [nextSegmentId, setNextSegmentId] = useState<string>();
   const [message, setMessage] = useState<MessageState>({
     kind: "idle",
     text: "プロジェクトを開くと翻訳レビュー行を自動読み込みします"
   });
   const [reviewFilters, setReviewFilters] = useState<ReviewFilters>(defaultReviewFilters);
-  const requestedReviewKeyRef = useRef<string | null>(null);
-  const pendingReviewLoadRef = useRef(false);
-  const reviewMetadataKeyRef = useRef<string | null>(null);
+  const pendingReviewLoadRef = useRef<ReviewLoad | null>(null);
   const reviewListRequestSeqRef = useRef(0);
   const reviewListRequestInFlightRef = useRef(false);
-  const reviewPageRequestInFlightRef = useRef(false);
   const saveRequestInFlightRef = useRef(false);
+  // A committed edit can still need a read. Never retain a write or a navigation callback here.
+  const savedReadRef = useRef<ReviewLoad | null>(null);
   useLayoutEffect(() => () => {
-    // A late save response must not navigate away from a different project.
+    reviewListRequestSeqRef.current++;
+    reviewListRequestInFlightRef.current = false;
+    pendingReviewLoadRef.current = null;
+    savedReadRef.current = null;
     saveRequestInFlightRef.current = false;
   }, []);
 
@@ -149,28 +170,19 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
   const hasDraft = selectedTranslation !== null && (textChanged || draftStatus !== selectedTranslation.translationStatus);
   const needsStatus = draftStatus === "untranslated" && draftText.length > 0;
 
-  const reviewFilterOptions = useMemo(
-    () => buildReviewFilterOptions(t, translations, characterNameById, reviewRowsBySegmentId),
-    [characterNameById, reviewRowsBySegmentId, t, translations]
-  );
-  const filteredTranslations = useMemo(
-    () =>
-      translations.filter((translation) =>
-        reviewTranslationMatchesFilters(t, translation, reviewFilters, characterNameById, reviewRowsBySegmentId)
-      ),
-    [characterNameById, reviewFilters, reviewRowsBySegmentId, t, translations]
-  );
-  const selectedFilteredIndex = useMemo(
-    () => filteredTranslations.findIndex((translation) => translation.segmentId === selectedSegmentId),
-    [filteredTranslations, selectedSegmentId]
-  );
-  const hasClientReviewFilters = hasReviewClientFilters(reviewFilters);
+  const reviewFilterOptions = useMemo(() => buildReviewFilterOptions(t, displayOptions, reviewFilters), [t, displayOptions, reviewFilters]);
+  const summary = describeFilters(t, applied, reviewFilterOptions);
+  const pending = Object.keys(applied).some(key => {
+    const field = key as keyof ReviewFilters;
+    return field === "search" ? reviewFilters.search.trim() !== applied.search : reviewFilters[field] !== applied[field];
+  });
+  const selectedFilteredIndex = translations.findIndex(row => row.segmentId === selectedSegmentId);
   const reviewPageStart = translations.length > 0 ? reviewOffset + 1 : 0;
   const reviewPageEnd = Math.min(reviewOffset + translations.length, reviewTotal);
-  const reviewCountLabel = hasClientReviewFilters
-    ? t("review.filteredPageCount", { visible: filteredTranslations.length, page: translations.length, total: reviewTotal })
-    : t("review.pageRange", { start: reviewPageStart, end: reviewPageEnd, total: reviewTotal });
-  const canUseReviewPagination = !isLoading && !isReviewPageLoading && !isSaving;
+  const reviewCountLabel = projectTotal === null ? "" : t("review.search.count", {
+    project: projectTotal, total: reviewTotal, start: reviewPageStart, end: reviewPageEnd
+  });
+  const canUseReviewPagination = !isLoading && !isSaving;
   const canGoPreviousReviewPage = isProjectOpen && reviewOffset > 0 && canUseReviewPagination;
   const canGoNextReviewPage = isProjectOpen && reviewOffset + reviewLimit < reviewTotal && canUseReviewPagination;
 
@@ -187,244 +199,6 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
     setDraftStatus(translation.translationStatus);
   };
 
-  const loadReviewMetadata = async (requestSeq: number, reason: ReviewLoadReason, forceRefresh: boolean) => {
-    if (!forceRefresh && reviewMetadataKeyRef.current === projectPath) {
-      return {
-        characterNameById,
-        reviewRowsBySegmentId,
-        loaded: false
-      };
-    }
-
-    logDiagnostic("review.metadata.start", {
-      seq: requestSeq,
-      reason,
-      endpoints: ["/api/projects/characters/list", "/api/projects/segments/list"],
-      coreStatus: reviewCoreStatus(coreConnection),
-      managedByTauri: coreConnection.managedByTauri === true
-    });
-
-    const [characterResult, segmentResult] = await Promise.allSettled([
-      listCharacters(coreConnection, { projectPath }),
-      listSegments(coreConnection, { projectPath, limit: 500, offset: 0 })
-    ]);
-
-    if (characterResult.status === "rejected") {
-      warnDiagnostic("review.metadata.error", {
-        seq: requestSeq,
-        reason,
-        endpoint: "/api/projects/characters/list",
-        latest: requestSeq === reviewListRequestSeqRef.current,
-        ...safeErrorDetails(characterResult.reason)
-      });
-    }
-
-    if (segmentResult.status === "rejected") {
-      warnDiagnostic("review.metadata.error", {
-        seq: requestSeq,
-        reason,
-        endpoint: "/api/projects/segments/list",
-        latest: requestSeq === reviewListRequestSeqRef.current,
-        ...safeErrorDetails(segmentResult.reason)
-      });
-    }
-
-    const loaded = characterResult.status === "fulfilled" && segmentResult.status === "fulfilled";
-    logDiagnostic("review.metadata.success", {
-      seq: requestSeq,
-      reason,
-      loaded,
-      characterLoaded: characterResult.status === "fulfilled",
-      segmentLoaded: segmentResult.status === "fulfilled"
-    });
-
-    return {
-      characterNameById:
-        characterResult.status === "fulfilled"
-          ? new Map(characterResult.value.characters.map((character) => [character.id, character.displayName]))
-          : characterNameById,
-      reviewRowsBySegmentId:
-        segmentResult.status === "fulfilled"
-          ? buildReviewRowsBySegmentId(segmentResult.value.segments)
-          : reviewRowsBySegmentId,
-      loaded
-    };
-  };
-
-  const loadTranslationRows = async (
-    nextSelectedSegmentId?: string | null,
-    successMessage?: string,
-    nextOffset = reviewOffset,
-    reason: ReviewLoadReason = "screen-or-status"
-  ) => {
-    if (saveRequestInFlightRef.current) return;
-    if (!isProjectOpen) {
-      reviewListRequestSeqRef.current += 1;
-      reviewListRequestInFlightRef.current = false;
-      reviewPageRequestInFlightRef.current = false;
-      setTranslations([]);
-      setCharacterNameById(new Map());
-      setReviewRowsBySegmentId(new Map());
-      setReviewTotal(0);
-      setReviewLimit(REVIEW_PAGE_LIMIT);
-      setReviewOffset(0);
-      setIsReviewPageLoading(false);
-      applySelectedTranslation(null);
-      requestedReviewKeyRef.current = null;
-      pendingReviewLoadRef.current = false;
-      setIsLoading(false);
-      reviewMetadataKeyRef.current = null;
-      setMessage({ kind: "idle", text: "プロジェクトを開くと、保存済みの翻訳を確認できます" });
-      return;
-    }
-
-    if (reviewListRequestInFlightRef.current) {
-      logDiagnostic("review.request.skip", {
-        reason,
-        blockedByInFlight: true,
-        requestedOffset: nextOffset,
-        currentOffset: reviewOffset,
-        limit: reviewLimit,
-        total: reviewTotal
-      });
-      return;
-    }
-
-    const requestSeq = reviewListRequestSeqRef.current + 1;
-    const isStale = () => requestSeq !== reviewListRequestSeqRef.current || pendingReviewLoadRef.current;
-    reviewListRequestSeqRef.current = requestSeq;
-    reviewListRequestInFlightRef.current = true;
-    setIsLoading(true);
-    setMessage({ kind: "idle", text: "翻訳レビュー行を読み込み中..." });
-
-    try {
-      const requestedOffset = Math.max(0, nextOffset);
-      const serverStatusFilter = reviewFilters.status === "all" ? undefined : reviewFilters.status;
-      const reviewRequestDetails = {
-        seq: requestSeq,
-        reason,
-        endpoint: "/api/projects/translations/list",
-        offset: requestedOffset,
-        limit: REVIEW_PAGE_LIMIT,
-        status: serverStatusFilter ?? "all",
-        coreStatus: reviewCoreStatus(coreConnection),
-        managedByTauri: coreConnection.managedByTauri === true
-      };
-      logDiagnostic("review.request.start", reviewRequestDetails);
-      const metadataRequest =
-        reason === "page"
-          ? Promise.resolve({
-              characterNameById,
-              reviewRowsBySegmentId,
-              loaded: false
-            })
-          : loadReviewMetadata(requestSeq, reason, reason === "manual-reload");
-      const [response, metadata] = await Promise.all([
-        listTranslations(coreConnection, {
-          projectPath,
-          limit: REVIEW_PAGE_LIMIT,
-          offset: requestedOffset,
-          status: serverStatusFilter
-        }),
-        metadataRequest
-      ]);
-      const nextRows = response.translations;
-      const preferredSelection =
-        nextRows.find((translation) => translation.segmentId === nextSelectedSegmentId) ??
-        nextRows.find((translation) => translation.segmentId === selectedSegmentId) ??
-        nextRows[0] ??
-        null;
-
-      if (isStale()) {
-        logDiagnostic("review.request.stale_success", {
-          ...reviewRequestDetails,
-          latestSeq: reviewListRequestSeqRef.current
-        });
-        return;
-      }
-
-      // The two list APIs use the same status predicate and display order.
-      // Fill only a missing visible page, never scan the project for metadata.
-      if (nextRows.some((row) => !metadata.reviewRowsBySegmentId.has(row.segmentId))) {
-        try {
-          const pageMetadata = await listSegments(coreConnection, {
-            projectPath,
-            limit: REVIEW_PAGE_LIMIT,
-            offset: requestedOffset,
-            filters: serverStatusFilter ? { translationStatus: serverStatusFilter } : undefined
-          });
-          if (isStale()) return;
-          const merged = new Map(metadata.reviewRowsBySegmentId);
-          for (const [id, row] of buildReviewRowsBySegmentId(pageMetadata.segments)) merged.set(id, row);
-          const visibleIds = new Set(nextRows.map((row) => row.segmentId));
-          for (const id of merged.keys()) {
-            if (merged.size <= REVIEW_METADATA_CACHE_LIMIT) break;
-            if (!visibleIds.has(id)) merged.delete(id);
-          }
-          metadata.reviewRowsBySegmentId = merged;
-        } catch (error) {
-          if (isStale()) return;
-          warnDiagnostic("review.metadata.error", {
-            seq: requestSeq, reason, endpoint: "/api/projects/segments/list", latest: true,
-            ...safeErrorDetails(error)
-          });
-        }
-      }
-
-      setTranslations(nextRows);
-      setCharacterNameById(metadata.characterNameById);
-      setReviewRowsBySegmentId(metadata.reviewRowsBySegmentId);
-      setReviewTotal(response.total);
-      setReviewLimit(REVIEW_PAGE_LIMIT);
-      setReviewOffset(requestedOffset);
-      applySelectedTranslation(preferredSelection);
-      if (metadata.loaded) {
-        reviewMetadataKeyRef.current = projectPath;
-      }
-      logDiagnostic("review.request.success", {
-        ...reviewRequestDetails,
-        rows: nextRows.length,
-        total: response.total,
-        metadataLoaded: metadata.loaded
-      });
-      setMessage({
-        kind: "success",
-        text: successMessage ?? (nextRows.length ? `${response.total}件中 ${requestedOffset + 1}〜${requestedOffset + nextRows.length}件を読み込みました` : "翻訳レビュー行はありません")
-      });
-    } catch (error) {
-      if (isStale()) {
-        warnDiagnostic("review.request.stale_error", {
-          seq: requestSeq,
-          reason,
-          endpoint: "/api/projects/translations/list",
-          latestSeq: reviewListRequestSeqRef.current,
-          latest: false,
-          ...safeErrorDetails(error)
-        });
-        return;
-      }
-
-      warnDiagnostic("review.request.error", {
-        seq: requestSeq,
-        reason,
-        endpoint: "/api/projects/translations/list",
-        offset: Math.max(0, nextOffset),
-        limit: REVIEW_PAGE_LIMIT,
-        latest: true,
-        coreStatus: reviewCoreStatus(coreConnection),
-        managedByTauri: coreConnection.managedByTauri === true,
-        ...safeErrorDetails(error)
-      });
-      const text = error instanceof Error ? error.message : "翻訳レビュー行の読込に失敗しました";
-      setMessage({ kind: "error", text });
-    } finally {
-      if (requestSeq === reviewListRequestSeqRef.current) {
-        reviewListRequestInFlightRef.current = false;
-        setIsLoading(false);
-      }
-    }
-  };
-
   const requestLeave = (proceed: () => void) => {
     if (saveRequestInFlightRef.current || prompt) return;
     if (hasDraft) setPrompt({ kind: "leave", proceed });
@@ -433,118 +207,106 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
 
   useImperativeHandle(ref, () => ({ requestLeave }));
 
-  const updateFilters = (patch: Partial<ReviewFilters>) => {
-    if (saveRequestInFlightRef.current) return;
-    const next = { ...reviewFilters, ...patch };
-    const apply = () => setReviewFilters(next);
-    const hidesSelection = selectedTranslation &&
-      !reviewTranslationMatchesFilters(t, selectedTranslation, next, characterNameById, reviewRowsBySegmentId);
-    if (next.status !== reviewFilters.status || hidesSelection) {
-      requestLeave(apply);
-    } else {
-      apply();
+  // Only one request runs at a time. Replace the queued intent, never the active page,
+  // when a newer search arrives before this one finishes.
+  const load = async (intent: ReviewLoad) => {
+    if (!isProjectOpen) return;
+    pendingReviewLoadRef.current = intent;
+    if (reviewListRequestInFlightRef.current) return;
+    const generation = ++reviewListRequestSeqRef.current;
+    reviewListRequestInFlightRef.current = true;
+    setIsLoading(true);
+    setMessage({ kind: "idle", text: "翻訳レビュー行を読み込み中..." });
+    try {
+      while (pendingReviewLoadRef.current && generation === reviewListRequestSeqRef.current) {
+        const job: ReviewLoad = pendingReviewLoadRef.current;
+        pendingReviewLoadRef.current = null;
+        const stale = () => generation !== reviewListRequestSeqRef.current || pendingReviewLoadRef.current !== null;
+        const request = {
+          projectPath, limit: REVIEW_PAGE_LIMIT, offset: job.offset,
+          filters: searchFilters(job.filters), anchorSegmentId: job.anchor,
+          includeOptions: !options || !!job.refreshOptions
+        };
+        try {
+          let page = await searchTranslations(coreConnection, request);
+          if (stale()) continue;
+          if (!request.includeOptions && options && missingChoices(page.translations, options)) {
+            page = await searchTranslations(coreConnection, { ...request, includeOptions: true });
+            if (stale()) continue;
+          }
+          const rows = page.translations;
+          const anchor = rows.find(row => row.segmentId === job.anchor);
+          const fallback = page.offset < job.offset ? rows.length - 1 : Math.min(job.index ?? 0, rows.length - 1);
+          setTranslations(rows);
+          if (page.options) setOptions(page.options);
+          setReviewOffset(page.offset);
+          setNextSegmentId(page.nextSegmentId);
+          setReviewTotal(page.total);
+          setProjectTotal(page.projectTotal);
+          setApplied(job.filters);
+          applySelectedTranslation(anchor ?? rows[fallback] ?? null);
+          const removed = job.savedId && !rows.some(row => row.segmentId === job.savedId) &&
+            (job.filters.status !== "all" || (!!job.filters.search.trim() && job.filters.target !== "source"));
+          setMessage({ kind: "success", text: removed ? t("review.search.removed") :
+            job.success ?? t("review.search.loaded") });
+          savedReadRef.current = null;
+        } catch (error) {
+          if (stale()) continue;
+          const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+          setMessage({ kind: "error", text: savedReadRef.current ? t("review.search.savedError")
+            : code === "not_found" ? t("review.search.unsupported")
+            : code === "invalid_response" || code === "invalid_json_response" ? t("review.search.invalid")
+            : isCoreNetworkError(error) ? t("review.search.network") : t("review.search.failed") });
+        }
+      }
+    } finally {
+      if (generation === reviewListRequestSeqRef.current) {
+        reviewListRequestInFlightRef.current = false;
+        setIsLoading(false);
+      }
     }
   };
 
+  const initialRead = useEffectEvent(() => void load({ filters: defaultReviewFilters, offset: 0 }));
   useEffect(() => {
-    if (!isProjectOpen) {
-      reviewListRequestSeqRef.current += 1;
-      reviewListRequestInFlightRef.current = false;
-      reviewPageRequestInFlightRef.current = false;
-      setTranslations([]);
-      applySelectedTranslation(null);
-      requestedReviewKeyRef.current = null;
-      pendingReviewLoadRef.current = false;
-      setIsLoading(false);
-      reviewMetadataKeyRef.current = null;
-      setCharacterNameById(new Map());
-      setReviewRowsBySegmentId(new Map());
-      setReviewTotal(0);
-      setReviewLimit(REVIEW_PAGE_LIMIT);
-      setReviewOffset(0);
-      setIsReviewPageLoading(false);
-      setMessage({ kind: "idle", text: "プロジェクトを開くと、保存済みの翻訳を確認できます" });
-      return;
-    }
+    if (isProjectOpen) initialRead();
+  }, [isProjectOpen]);
 
-    const key = reviewLoadKey(projectPath, reviewFilters.status);
-    if (requestedReviewKeyRef.current !== key) {
-      requestedReviewKeyRef.current = key;
-      pendingReviewLoadRef.current = true;
-      setTranslations([]);
-      applySelectedTranslation(null);
-      setReviewOffset(0);
-      setReviewTotal(0);
-    }
+  const updateFilters = (patch: Partial<ReviewFilters>) => {
+    if (!saveRequestInFlightRef.current) setReviewFilters(current => ({ ...current, ...patch }));
+  };
 
-    // Keep one list read in flight. Its completion wakes this effect with the
-    // latest project and status, even if the user switched back to "all".
-    if (!pendingReviewLoadRef.current || isLoading || isSaving || reviewListRequestInFlightRef.current) return;
-    pendingReviewLoadRef.current = false;
-    void loadTranslationRows(null, undefined, 0, "screen-or-status");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectPath, isProjectOpen, reviewFilters.status, isLoading, isSaving]);
+  const search = () => requestLeave(() => void load({
+    filters: { ...reviewFilters, search: reviewFilters.search.trim() }, offset: 0
+  }));
 
-  useEffect(() => {
-    setReviewFilters((current) => {
-      const next: ReviewFilters = {
-        ...current,
-        chapter: validReviewValueFilter(current.chapter, reviewFilterOptions.chapter),
-        scene: validReviewValueFilter(current.scene, reviewFilterOptions.scene),
-        speaker: validReviewValueFilter(current.speaker, reviewFilterOptions.speaker),
-        listener: validReviewValueFilter(current.listener, reviewFilterOptions.listener),
-        tag: validReviewValueFilter(current.tag, reviewFilterOptions.tag),
-        format: validReviewValueFilter(current.format, reviewFilterOptions.format)
-      };
+  const clearFilters = () => requestLeave(() => {
+    setReviewFilters(defaultReviewFilters);
+    void load({ filters: defaultReviewFilters, offset: 0, anchor: selectedSegmentId ?? undefined });
+  });
 
-      return reviewFiltersEqual(current, next) ? current : next;
-    });
-  }, [reviewFilterOptions]);
-
-  useEffect(() => {
-    if (saveRequestInFlightRef.current || hasDraft || !translations.length) {
-      return;
-    }
-
-    if (selectedSegmentId && filteredTranslations.some((translation) => translation.segmentId === selectedSegmentId)) {
-      return;
-    }
-
-    applySelectedTranslation(filteredTranslations[0] ?? null);
-  }, [filteredTranslations, hasDraft, isSaving, selectedSegmentId, translations.length]);
+  const loadPosition = (offset: number, anchor?: string) => {
+    const intent = { filters: applied, offset, anchor };
+    if (savedReadRef.current) savedReadRef.current = intent;
+    void load(intent);
+  };
 
   const handleSelectTranslation = (translation: CoreTranslationDto) => {
     if (isLoading || translation.segmentId === selectedSegmentId) return;
-    requestLeave(() => applySelectedTranslation(translation));
+    requestLeave(() => {
+      if (savedReadRef.current) {
+        loadPosition(reviewOffset, translation.segmentId);
+      } else applySelectedTranslation(translation);
+    });
   };
 
-  const loadReviewPage = async (nextOffset: number) => {
-    if (reviewPageRequestInFlightRef.current || reviewListRequestInFlightRef.current || isLoading || isSaving) {
-      logDiagnostic("review.request.skip", {
-        reason: "page",
-        blockedByPageInFlight: reviewPageRequestInFlightRef.current,
-        blockedByInFlight: reviewListRequestInFlightRef.current,
-        isLoading,
-        isSaving,
-        currentOffset: reviewOffset,
-        requestedOffset: nextOffset,
-        limit: reviewLimit,
-        total: reviewTotal
-      });
-      return;
-    }
-
-    reviewPageRequestInFlightRef.current = true;
-    setIsReviewPageLoading(true);
-    const boundedOffset = Math.max(0, nextOffset);
-
-    try {
-      await loadTranslationRows(null, undefined, boundedOffset, "page");
-    } finally {
-      reviewPageRequestInFlightRef.current = false;
-      setIsReviewPageLoading(false);
-    }
-  };
+  const reload = () => requestLeave(() => {
+    const position = savedReadRef.current ?? {
+      filters: applied, offset: reviewOffset, anchor: selectedSegmentId ?? undefined,
+      index: Math.max(0, selectedFilteredIndex)
+    };
+    void load({ ...position, refreshOptions: true, success: "再読み込みしました" });
+  });
 
   const handleKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (prompt || event.ctrlKey || event.altKey || event.metaKey || isFormControlTarget(event.target)) return;
@@ -552,9 +314,9 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
     if (selectedFilteredIndex === -1) return;
 
     const nextIndex = selectedFilteredIndex + (event.key === "ArrowDown" ? 1 : -1);
-    if (!filteredTranslations[nextIndex]) return;
+    if (!translations[nextIndex]) return;
     event.preventDefault();
-    handleSelectTranslation(filteredTranslations[nextIndex]);
+    handleSelectTranslation(translations[nextIndex]);
   });
 
   useEffect(() => {
@@ -570,7 +332,7 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
   };
 
   const handleSave = async (
-    statusOverride?: CoreTranslationStatus, proceed?: () => void, deletionConfirmed = false, historyId?: number
+    statusOverride?: CoreTranslationStatus, proceed?: () => void, deletionConfirmed = false, restore?: TranslationHistoryEntry
   ) => {
     if (saveRequestInFlightRef.current || reviewListRequestInFlightRef.current) return;
     if (!isProjectOpen) {
@@ -586,14 +348,14 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
     const trimmedText = draftText.trim();
     const nextStatus = statusOverride ?? draftStatus;
 
-    if (historyId && hasDraft) return;
-    if (!historyId && !statusOverride && needsStatus) {
+    if (restore && hasDraft) return;
+    if (!restore && !statusOverride && needsStatus) {
       setMessage({ kind: "warning", text: t("review.message.chooseStatus") });
       document.getElementById("review-translation-status")?.focus();
       return;
     }
 
-    if (!historyId && textRequiredStatuses.includes(nextStatus) && !trimmedText) {
+    if (!restore && textRequiredStatuses.includes(nextStatus) && !trimmedText) {
       setMessage({
         kind: "error",
         text: t("review.message.textRequired", { status: translationStatusLabel(t, nextStatus) })
@@ -601,7 +363,7 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
       return;
     }
 
-    if (!historyId && !deletionConfirmed && selectedTranslation.translatedText && !trimmedText) {
+    if (!restore && !deletionConfirmed && selectedTranslation.translatedText && !trimmedText) {
       setPrompt({ kind: "delete", proceed });
       return;
     }
@@ -617,8 +379,8 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
         expectedInputRevision: selectedTranslation.inputRevision ?? 0,
         expectedRevision: selectedTranslation.translationRevision ?? 0
       };
-      const response = historyId
-        ? await restoreTranslation(coreConnection, { ...row, historyId })
+      const response = restore
+        ? await restoreTranslation(coreConnection, { ...row, historyId: restore.id })
         : await updateTranslation(coreConnection, {
             ...row,
             translatedText: nextStatus === "untranslated" ? null : draftText,
@@ -626,31 +388,52 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
           });
       if (!saveRequestInFlightRef.current) return;
 
-      setTranslations((current) =>
-        current.map((translation) =>
-          translation.segmentId === response.translation.segmentId ? response.translation : translation
-        )
-      );
-      if (historyId) {
-        applySelectedTranslation(response.translation);
-        setMessage({ kind: "success", text: t("review.history.restored") });
-      } else if (!proceed && advanceAfterSave && selectedFilteredIndex !== -1 && selectedFilteredIndex < filteredTranslations.length - 1) {
-        applySelectedTranslation(filteredTranslations[selectedFilteredIndex + 1]);
-        setMessage({
-          kind: "success",
-          text: statusOverride === "reviewed" ? "確認済みにしました。次の行へ移動しました" : "変更を保存しました。次の行へ移動しました"
-        });
-      } else {
-        applySelectedTranslation(response.translation);
-        setMessage({ kind: "success", text: statusOverride === "reviewed" ? "確認済みにしました" : "変更を保存しました" });
+      // Core trims edits using Rust str::trim. Restores use the exact snapshot, including null.
+      const expectedText = restore ? restore.translatedText :
+        nextStatus === "untranslated" ? null : draftText.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      const saved = response.translation;
+      const changed = saved.translatedText !== selectedTranslation.translatedText ||
+        saved.translationStatus !== selectedTranslation.translationStatus;
+      if (saved.translatedText !== expectedText || saved.translationStatus !== (restore?.translationStatus ?? nextStatus) ||
+          (changed && saved.translationRevision === row.expectedRevision)) {
+        setMessage({ kind: "warning", text: saveResultUnknownMessage(language) });
+        return;
+      }
+
+      setTranslations(current => current.map(item => item.segmentId === saved.segmentId ? saved : item));
+      const success = restore ? t("review.history.restored") :
+        statusOverride === "reviewed" ? "確認済みにしました" : "変更を保存しました";
+      const next = !proceed && !restore && advanceAfterSave ? translations[selectedFilteredIndex + 1] : undefined;
+      // Only status and translated text can change membership on a translation write.
+      // Keep Core responsible for all text matching, even when both sides are searched.
+      const needsRefresh = savedReadRef.current !== null ||
+        (applied.status !== "all" && saved.translationStatus !== selectedTranslation.translationStatus) ||
+        (applied.search !== "" && applied.target !== "source" && saved.translatedText !== selectedTranslation.translatedText) ||
+        saved.displayOrder !== selectedTranslation.displayOrder;
+      if (!proceed && !needsRefresh) {
+        applySelectedTranslation(next ?? saved);
+        setMessage({ kind: "success", text: success });
+        return;
+      }
+      applySelectedTranslation(saved);
+      // Manual retry keeps the committed row when possible, otherwise its former position.
+      const position = {
+        filters: applied, offset: reviewOffset, index: selectedFilteredIndex,
+        anchor: saved.segmentId, savedId: saved.segmentId
+      };
+      savedReadRef.current = position;
+      if (!proceed) {
+        void load({ ...position, anchor: next?.segmentId ?? position.anchor, success });
       }
     } catch (error) {
-      const text = error instanceof Error && "code" in error && (error.code === "translation_conflict" || error.code === "segment_conflict")
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      const uncertain = isCoreNetworkError(error) || code === "invalid_response" || code === "invalid_json_response";
+      const text = code === "translation_conflict" || code === "segment_conflict"
         ? t("review.history.conflict")
-        : isCoreNetworkError(error) ? saveResultUnknownMessage(language)
-        : historyId ? t("review.history.restoreError")
+        : uncertain ? saveResultUnknownMessage(language)
+        : restore ? t("review.history.restoreError")
         : error instanceof Error ? error.message : "翻訳レビュー行の保存に失敗しました";
-      setMessage({ kind: isCoreNetworkError(error) ? "warning" : "error", text });
+      setMessage({ kind: uncertain ? "warning" : "error", text });
       return;
     } finally {
       saveRequestInFlightRef.current = false;
@@ -671,7 +454,7 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
         actions={
           <button
             type="button"
-            onClick={() => requestLeave(() => void loadTranslationRows(selectedSegmentId, "再読み込みしました", reviewOffset, "manual-reload"))}
+            onClick={reload}
             disabled={!hasProjectPath || isLoading || isSaving}
           >
             {isLoading ? t("review.action.loading") : t("review.action.reload")}
@@ -774,56 +557,65 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
             ))}
           </select>
         </label>
-        <label>
-          {t("review.filters.search")}
-          <input
-            className="input"
-            onChange={(event) => updateFilters({ search: event.target.value })}
-            disabled={isSaving}
-            placeholder={t("review.filters.search")}
-            type="search"
-            value={reviewFilters.search}
-          />
-        </label>
+        <div className="review-search-controls">
+          <label>
+            {t("review.search.target")}
+            <select disabled={isSaving} value={reviewFilters.target} onChange={event => updateFilters({ target: event.target.value as ReviewFilters["target"] })}>
+              {(["both", "source", "translation"] as const).map(target =>
+                <option key={target} value={target}>{t(`review.search.${target}`)}</option>)}
+            </select>
+          </label>
+          <input className="input" type="search" aria-label={t("review.filters.search")}
+            placeholder={t("review.search.placeholder")} value={reviewFilters.search} disabled={isSaving}
+            onChange={event => updateFilters({ search: event.target.value })}
+            onKeyDown={event => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && hasProjectPath) {
+                event.preventDefault();
+                search();
+              }
+            }} />
+          <button className="primary-button" type="button" disabled={isSaving || !hasProjectPath} onClick={search}>{t("review.filters.search")}</button>
+          <button type="button" disabled={isSaving || !hasProjectPath} onClick={clearFilters}>{t("review.search.clear")}</button>
+        </div>
+        <div className="review-search-summary small">
+          <div role="status">
+            <strong>{reviewCountLabel}</strong>
+            {summary && <span className="muted">{summary}</span>}
+            {pending && <strong className="connection-warning">{t("review.search.pending")}</strong>}
+          </div>
+          {reviewTotal > reviewLimit && (
+            <div className="pagination-toolbar">
+              <button
+                className="pagination-button"
+                disabled={!canGoPreviousReviewPage}
+                onClick={() => requestLeave(() => loadPosition(reviewOffset - reviewLimit))}
+                type="button"
+              >
+                {t("shared.pagination.previous")}
+              </button>
+              <button
+                className="pagination-button"
+                disabled={!canGoNextReviewPage}
+                onClick={() => requestLeave(() => loadPosition(reviewOffset + reviewLimit, nextSegmentId))}
+                type="button"
+              >
+                {t("shared.pagination.next")}
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      {reviewTotal > reviewLimit ? (
-        <div className="pagination-toolbar">
-          <span className="muted small">
-            {t("review.pageRange", { start: reviewPageStart, end: reviewPageEnd, total: reviewTotal })}
-          </span>
-          <button
-            className="pagination-button"
-            disabled={!canGoPreviousReviewPage}
-            onClick={() => requestLeave(() => void loadReviewPage(reviewOffset - reviewLimit))}
-            type="button"
-          >
-            {t("shared.pagination.previous")}
-          </button>
-          <button
-            className="pagination-button"
-            disabled={!canGoNextReviewPage}
-            onClick={() => requestLeave(() => void loadReviewPage(reviewOffset + reviewLimit))}
-            type="button"
-          >
-            {t("shared.pagination.next")}
-          </button>
-          <span className="muted small">
-            {reviewFilters.status === "all"
-              ? t("review.pageHelp")
-              : t("review.pageHelpStatus", { status: translationStatusLabel(t, reviewFilters.status) })}
-          </span>
-        </div>
-      ) : null}
-
       <div className="split-list-detail review-layout">
-        <Panel title={t("review.list.title")} meta={<span className="muted small">{reviewCountLabel}</span>}>
-          {filteredTranslations.length ? (
+        <Panel title={t("review.list.title")}>
+          {translations.length ? (
             <div className="review-row-list">
-              {filteredTranslations.map((translation, index) => (
+              {translations.map((translation, index) => (
                 <button
                   className={`list-item review-row-item ${translation.segmentId === selectedSegmentId ? "active" : ""}`}
                   key={translation.segmentId}
+                  ref={translation.segmentId === selectedSegmentId ? selectedRow : undefined}
+                  aria-current={translation.segmentId === selectedSegmentId ? "true" : undefined}
                   type="button"
                   onClick={() => handleSelectTranslation(translation)}
                   disabled={isSaving || isLoading}
@@ -844,7 +636,7 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
             </div>
           ) : (
             <p className="muted small">
-              {hasProjectPath ? (translations.length ? t("review.empty.noMatches") : t("review.empty.notLoaded")) : t("review.empty.noProject")}
+              {hasProjectPath ? (projectTotal === null ? t("review.empty.notLoaded") : projectTotal === 0 ? t("review.search.noRows") : t("review.empty.noMatches")) : t("review.empty.noProject")}
             </p>
           )}
         </Panel>
@@ -904,7 +696,7 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
                 current={selectedTranslation}
                 hasDraft={hasDraft}
                 busy={isLoading || isSaving}
-                onRestore={(id) => setPrompt({ kind: "restore", id })}
+                onRestore={(entry) => setPrompt({ kind: "restore", entry })}
               />
 
               <details className="review-details">
@@ -969,7 +761,7 @@ function ReviewSession({ coreConnection, currentProject, ref }: ReviewScreenProp
           onConfirm={() => {
             setPrompt(null);
             if (prompt.kind === "restore") {
-              void handleSave(undefined, undefined, false, prompt.id);
+              void handleSave(undefined, undefined, false, prompt.entry);
             } else if (prompt.kind === "clear") {
               handleClearDraft();
             } else if (prompt.kind === "delete") {
@@ -997,7 +789,7 @@ function TranslationHistory({ config, current, hasDraft, busy, onRestore }: {
   current: CoreTranslationDto;
   hasDraft: boolean;
   busy: boolean;
-  onRestore: (id: number) => void;
+  onRestore: (entry: TranslationHistoryEntry) => void;
 }) {
   const { t, language } = useI18n();
   const [open, setOpen] = useState(false);
@@ -1048,7 +840,7 @@ function TranslationHistory({ config, current, hasDraft, busy, onRestore }: {
                 <button type="button" className="compact-secondary-button"
                   disabled={busy || hasDraft || (entry.translatedText === current.translatedText &&
                     entry.translationStatus === current.translationStatus)}
-                  onClick={() => onRestore(entry.id)}>{t("review.history.restore")}</button>
+                  onClick={() => onRestore(entry)}>{t("review.history.restore")}</button>
               </div>
               <p className="review-source-block">{entry.translatedText || t("review.history.blank")}</p>
             </article>
@@ -1112,269 +904,94 @@ function characterDisplayName(t: TranslateFn, characterId: string | null, charac
     return t("review.unset");
   }
 
-  return characterNameById.get(characterId) ?? t("review.unset");
+  return characterNameById.get(characterId) ?? t("review.search.missing");
 }
 
-function buildReviewRowsBySegmentId(segments: CoreSegmentDto[]): Map<string, SegmentRow> {
-  return new Map(segments.map((segment, index) => [segment.id, coreSegmentToRow(segment, index)]));
-}
-
-function buildReviewFilterOptions(
-  t: TranslateFn,
-  translations: CoreTranslationDto[],
-  characterNameById: Map<string, string>,
-  reviewRowsBySegmentId: Map<string, SegmentRow>
-): Record<"chapter" | "scene" | "speaker" | "listener" | "tag" | "format", ReviewFilterOption[]> {
+function searchFilters(filters: ReviewFilters): ReviewSearchFilters {
+  const value = (v: ReviewValueFilter) => v.startsWith("value:") ? v.slice(6) : undefined;
   return {
-    chapter: buildReviewValueOptions(t, translations.map((translation) => reviewChapterValue(translation, reviewRowsBySegmentId))),
-    scene: buildReviewValueOptions(t, translations.map((translation) => reviewSceneValue(t, translation, reviewRowsBySegmentId))),
-    speaker: buildReviewValueOptions(t, translations.map((translation) => reviewCharacterFilterValue(translation.speakerId, characterNameById))),
-    listener: buildReviewValueOptions(t, translations.map((translation) => reviewCharacterFilterValue(translation.listenerId, characterNameById))),
-    tag: buildReviewValueOptions(t, translations.flatMap((translation) => reviewSemanticTags(translation, reviewRowsBySegmentId))),
-    format: buildReviewValueOptions(t, translations.flatMap((translation) => reviewFormatTags(translation, reviewRowsBySegmentId)), reviewFormatValues)
+    text: filters.search.trim() || undefined, textTarget: filters.target,
+    status: filters.status === "all" ? undefined : filters.status,
+    chapterContextId: value(filters.chapter), chapterUnset: filters.chapter === REVIEW_FILTER_UNSET,
+    sceneContextId: value(filters.scene), sceneUnset: filters.scene === REVIEW_FILTER_UNSET,
+    speakerId: value(filters.speaker), speakerUnset: filters.speaker === REVIEW_FILTER_UNSET,
+    listenerId: value(filters.listener), listenerUnset: filters.listener === REVIEW_FILTER_UNSET,
+    tag: value(filters.tag), tagUnset: filters.tag === REVIEW_FILTER_UNSET,
+    sourceFormat: value(filters.format), sourceFormatUnset: filters.format === REVIEW_FILTER_UNSET
   };
 }
 
-function buildReviewValueOptions(t: TranslateFn, values: string[], extraValues: string[] = []): ReviewFilterOption[] {
-  const rawValues = new Set<string>();
-  let hasUnset = false;
+function missingChoices(rows: Awaited<ReturnType<typeof searchTranslations>>["translations"], options: ReviewSearchOptions) {
+  const characters = new Set(options.characters.map(v => v.id));
+  const chapters = new Set(options.chapters.map(v => v.id));
+  const scenes = new Set(options.scenes.map(v => v.id));
+  return rows.some(({ speakerId, listenerId, reviewMeta: meta }) =>
+    (speakerId && !characters.has(speakerId)) || (listenerId && !characters.has(listenerId)) ||
+    (meta.chapterContextId && !chapters.has(meta.chapterContextId)) || (meta.sceneContextId && !scenes.has(meta.sceneContextId)) ||
+    meta.tags.some(tag => !options.tags.includes(tag)) || meta.formats.some(format => !options.formats.includes(format)));
+}
 
-  for (const value of values) {
-    const normalized = value.trim();
+// Core cannot anticipate the UI language. Keep literal names ahead of generated
+// selection prefixes, and keep system choices distinct in both rows and filters.
+function reviewDisplayOptions(t: TranslateFn, data: ReviewSearchOptions): ReviewSearchOptions {
+  function labels<T extends { label: string; scopeType?: string }>(items: T[]) {
+    const used = new Set([t("segments.filter.all"), t("segments.filter.unset"), t("review.search.missing")]);
+    const literal = new Set(items.filter(item => item.scopeType !== "selection").map(item => item.label));
+    const names = items.map(item => item.scopeType === "selection"
+      ? `${t("segments.context.selectionRange")}: ${item.label}` : item.label);
+    const reserved = new Set(names);
+    return items.map((item, index) => {
+      const base = names[index];
+      let label = base;
+      if (used.has(base) || (item.scopeType === "selection" && literal.has(base))) {
+        let number = 1;
+        do { label = `${base} (${number++})`; } while (reserved.has(label) || used.has(label));
+      }
+      used.add(label);
+      return label === item.label ? item : { ...item, label };
+    });
+  }
+  return { ...data, characters: labels(data.characters), chapters: labels(data.chapters), scenes: labels(data.scenes) };
+}
 
-    if (isUnsetReviewFilterValue(normalized)) {
-      hasUnset = true;
-    } else {
-      rawValues.add(normalized);
+const choiceKeys = ["chapter", "scene", "tag", "format", "speaker", "listener"] as const;
+function buildReviewFilterOptions(t: TranslateFn, data: ReviewSearchOptions | null, current: ReviewFilters) {
+  function choices(key: typeof choiceKeys[number], values: {id: string; label: string}[] = []) {
+    const rows: ReviewFilterOption[] = [
+      { value: REVIEW_FILTER_ALL, label: t("segments.filter.all") },
+      { value: REVIEW_FILTER_UNSET, label: t("segments.filter.unset") }
+    ];
+    for (const item of values) rows.push({ value: `value:${item.id}`, label: item.label });
+    if (!rows.some(row => row.value === current[key])) {
+      rows.push({ value: current[key], label: t("review.search.missing") });
     }
+    return rows;
   }
-
-  for (const value of extraValues) {
-    const normalized = value.trim();
-
-    if (normalized) {
-      rawValues.add(normalized);
-    }
-  }
-
-  const options: ReviewFilterOption[] = [{ value: REVIEW_FILTER_ALL, label: t("segments.filter.all") }];
-
-  if (hasUnset) {
-    options.push({ value: REVIEW_FILTER_UNSET, label: t("segments.filter.unset") });
-  }
-
-  for (const value of [...rawValues].sort((a, b) => a.localeCompare(b, "ja"))) {
-    options.push({ value: reviewFilterValueFor(value), label: value });
-  }
-
-  return options;
+  const literal = (id: string) => ({id, label:id});
+  return {
+    chapter: choices("chapter", data?.chapters),
+    scene: choices("scene", data?.scenes),
+    speaker: choices("speaker", data?.characters),
+    listener: choices("listener", data?.characters),
+    tag: choices("tag", data?.tags.map(literal)),
+    format: choices("format", data?.formats.map(literal))
+  };
 }
 
-function reviewTranslationMatchesFilters(
-  t: TranslateFn,
-  translation: CoreTranslationDto,
-  filters: ReviewFilters,
-  characterNameById: Map<string, string>,
-  reviewRowsBySegmentId: Map<string, SegmentRow>
-): boolean {
-  if (filters.status !== "all" && translation.translationStatus !== filters.status) {
-    return false;
+function describeFilters(t: TranslateFn, filters: ReviewFilters, options: ReturnType<typeof buildReviewFilterOptions>) {
+  const parts: string[] = [];
+  if (filters.status !== "all") parts.push(t("review.filters.status") + " · " + translationStatusLabel(t, filters.status));
+  for (const key of choiceKeys) {
+    if (filters[key] === REVIEW_FILTER_ALL) continue;
+    const label = options[key].find(row => row.value === filters[key])?.label ?? t("review.search.missing");
+    parts.push(t(`review.filters.${key}`) + " · " + label);
   }
-
-  if (!reviewFilterMatches(filters.chapter, [reviewChapterValue(translation, reviewRowsBySegmentId)])) {
-    return false;
-  }
-
-  if (!reviewFilterMatches(filters.scene, [reviewSceneValue(t, translation, reviewRowsBySegmentId)])) {
-    return false;
-  }
-
-  if (!reviewFilterMatches(filters.speaker, [reviewCharacterFilterValue(translation.speakerId, characterNameById)])) {
-    return false;
-  }
-
-  if (!reviewFilterMatches(filters.listener, [reviewCharacterFilterValue(translation.listenerId, characterNameById)])) {
-    return false;
-  }
-
-  if (!reviewFilterMatches(filters.tag, reviewSemanticTags(translation, reviewRowsBySegmentId))) {
-    return false;
-  }
-
-  if (!reviewFilterMatches(filters.format, reviewFormatTags(translation, reviewRowsBySegmentId))) {
-    return false;
-  }
-
-  const search = filters.search.trim().toLocaleLowerCase();
-
-  if (search) {
-    const sourceText = translation.sourceText.toLocaleLowerCase();
-    const translatedText = (translation.translatedText ?? "").toLocaleLowerCase();
-
-    return sourceText.includes(search) || translatedText.includes(search);
-  }
-
-  return true;
-}
-
-function reviewFilterMatches(filter: ReviewValueFilter, values: string[]): boolean {
-  if (filter === REVIEW_FILTER_ALL) {
-    return true;
-  }
-
-  const normalizedValues = values.map((value) => value.trim()).filter(Boolean);
-
-  if (filter === REVIEW_FILTER_UNSET) {
-    return normalizedValues.length === 0 || normalizedValues.every(isUnsetReviewFilterValue);
-  }
-
-  const rawValue = rawValueFromReviewFilter(filter);
-  return Boolean(rawValue && normalizedValues.includes(rawValue));
-}
-
-function validReviewValueFilter(current: ReviewValueFilter, options: ReviewFilterOption[]): ReviewValueFilter {
-  return options.some((option) => option.value === current) ? current : REVIEW_FILTER_ALL;
-}
-
-function reviewFiltersEqual(left: ReviewFilters, right: ReviewFilters): boolean {
-  return (
-    left.chapter === right.chapter &&
-    left.format === right.format &&
-    left.listener === right.listener &&
-    left.scene === right.scene &&
-    left.search === right.search &&
-    left.speaker === right.speaker &&
-    left.status === right.status &&
-    left.tag === right.tag
-  );
-}
-
-function hasReviewClientFilters(filters: ReviewFilters): boolean {
-  return (
-    filters.chapter !== REVIEW_FILTER_ALL ||
-    filters.format !== REVIEW_FILTER_ALL ||
-    filters.listener !== REVIEW_FILTER_ALL ||
-    filters.scene !== REVIEW_FILTER_ALL ||
-    Boolean(filters.search.trim()) ||
-    filters.speaker !== REVIEW_FILTER_ALL ||
-    filters.tag !== REVIEW_FILTER_ALL
-  );
-}
-
-function reviewCoreStatus(coreConnection: CoreConnectionConfig): string {
-  const candidate = coreConnection as CoreConnectionConfig & { status?: unknown };
-  return typeof candidate.status === "string" ? candidate.status : "unknown";
-}
-
-function reviewLoadKey(projectPath: string, status: ReviewStatusFilter): string {
-  return `${projectPath}::${status}`;
+  if (filters.search) parts.push(t(`review.search.${filters.target}`) + " · " + filters.search);
+  return parts.join(" / ");
 }
 
 function reviewDisplayNumber(translation: CoreTranslationDto, offset: number, index: number): number {
   return translation.displayOrder > 0 ? translation.displayOrder : offset + index + 1;
-}
-
-function reviewFilterValueFor(value: string): ReviewValueFilter {
-  return `value:${value}` as ReviewValueFilter;
-}
-
-function rawValueFromReviewFilter(filter: ReviewValueFilter): string | null {
-  return filter.startsWith("value:") ? filter.slice("value:".length) : null;
-}
-
-function isUnsetReviewFilterValue(value: string): boolean {
-  return !value || value === "-";
-}
-
-function reviewChapterValue(translation: CoreTranslationDto, reviewRowsBySegmentId: Map<string, SegmentRow>): string {
-  return reviewRowsBySegmentId.get(translation.segmentId)?.chapter ?? sourceRefString(translation.sourceRef, ["chapter", "chapterName"]);
-}
-
-function reviewSceneValue(t: TranslateFn, translation: CoreTranslationDto, reviewRowsBySegmentId: Map<string, SegmentRow>): string {
-  const row = reviewRowsBySegmentId.get(translation.segmentId);
-
-  return row
-    ? formatSegmentSceneLabel(row, { selectionRange: t("segments.context.selectionRange") })
-    : sourceRefString(translation.sourceRef, ["scene", "sceneName"]);
-}
-
-function reviewCharacterFilterValue(characterId: string | null, characterNameById: Map<string, string>): string {
-  if (!characterId) {
-    return "";
-  }
-
-  return characterNameById.get(characterId) ?? characterId;
-}
-
-function reviewSemanticTags(translation: CoreTranslationDto, reviewRowsBySegmentId: Map<string, SegmentRow>): string[] {
-  const row = reviewRowsBySegmentId.get(translation.segmentId);
-
-  if (row) {
-    return visibleSemanticTags(row.tags);
-  }
-
-  const tags = [
-    ...sourceRefStringArray(translation.sourceRef, "tags"),
-    sourceRefString(translation.sourceRef, ["tag", "segmentType", "blockType", "category"])
-  ];
-
-  return uniqueSorted(tags.map((tag) => tag.trim()).filter((tag) => tag && !isFormatTag(tag)));
-}
-
-function reviewFormatTags(translation: CoreTranslationDto, reviewRowsBySegmentId: Map<string, SegmentRow>): string[] {
-  const row = reviewRowsBySegmentId.get(translation.segmentId);
-
-  if (row) {
-    return visibleFormatTags(row);
-  }
-
-  const formats = [
-    sourceRefString(translation.sourceRef, ["format", "sourceFormat"]),
-    ...sourceRefStringArray(translation.sourceRef, "formats")
-  ];
-
-  return uniqueSorted(
-    formats
-      .map(normalizeFormatTag)
-      .filter((format) => format && isFormatTag(format))
-  );
-}
-
-function sourceRefString(sourceRef: CoreSourceRef, keys: string[]): string {
-  for (const key of keys) {
-    const value = sourceRef[key];
-
-    if (typeof value === "string" && value.trim()) {
-      return value.trim();
-    }
-
-    if (typeof value === "number" && Number.isFinite(value)) {
-      return String(value);
-    }
-  }
-
-  return "";
-}
-
-function sourceRefStringArray(sourceRef: CoreSourceRef, key: string): string[] {
-  const value = sourceRef[key];
-
-  if (Array.isArray(value)) {
-    return value.flatMap((item) => (typeof item === "string" ? [item.trim()] : []));
-  }
-
-  if (typeof value === "string") {
-    return value
-      .split(/[,;|]/)
-      .map((item) => item.trim())
-      .filter(Boolean);
-  }
-
-  return [];
-}
-
-function uniqueSorted(values: string[]): string[] {
-  return [...new Set(values)].sort((a, b) => a.localeCompare(b, "ja"));
 }
 
 function formatReviewSavedId(t: TranslateFn, id: string | null | undefined): string {

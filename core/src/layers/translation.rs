@@ -1,5 +1,6 @@
 pub(crate) mod history;
 pub(crate) mod progress;
+pub(crate) mod search;
 
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
@@ -4061,8 +4062,9 @@ fn load_run_plan_segments(project: &ProjectRecord) -> Result<Vec<RunPlanSegment>
                 ApiError::bad_request("invalid_project_db", "failed to read segment")
             })?,
             source_ref,
-            chapter_context_id: labels.and_then(|label| label.chapter_context_id.clone()),
-            scene_context_id: labels.and_then(|label| label.scene_context_id.clone()),
+            chapter_context_id: labels
+                .and_then(|label| label.chapter.as_ref().map(|v| v.id.clone())),
+            scene_context_id: labels.and_then(|label| label.scene.as_ref().map(|v| v.id.clone())),
         });
     }
 

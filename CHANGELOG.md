@@ -2,7 +2,13 @@
 
 [日本語](CHANGELOG.ja.md) · [Getting started](README.md)
 
-## 0.2.0 · Windows x64 preview candidate
+## 0.3.0 · Windows x64 public preview
+
+- Search source text and saved translations across all pages in Review. Narrow results by translation status, speaker or scene.
+- Select Entire project in Translation QA to check more than 500 rows. Japanese dialogue checks follow passages across batch boundaries.
+- See preparation and check progress and a breakdown by rule. Stopping keeps results received so far and shows how many rows remain. Restarting begins at the first row. Checked rows only still accepts up to 500 rows.
+
+## 0.2.0 · Windows x64 public preview
 
 - Create and open projects with a folder picker. Recent projects show their language pairs.
 - If a row is still marked Untranslated, Review keeps your draft and asks you to choose a status before saving. You can restore a previous translation from history. Stale edits are checked before saving.

@@ -12,38 +12,52 @@ pub(super) fn japanese(language: &str) -> bool {
 // Positions are in the full, effective source in display order. Closing a quote,
 // inserting narration and opening another in the same row joins the two ranges:
 // that row starts AND finishes inside speech. Do not guess an end at EOF.
-pub(super) fn spans<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<RangeInclusive<usize>> {
-    let mut spans: Vec<RangeInclusive<usize>> = Vec::new();
-    let mut open = None;
-    for (index, line) in lines.enumerate() {
+#[derive(Default)]
+pub(super) struct SpanScanner {
+    open: Option<(usize, char)>,
+    pub(super) spans: Vec<RangeInclusive<usize>>,
+    next: usize,
+}
+
+impl SpanScanner {
+    pub(super) fn push(&mut self, line: &str) {
+        let index = self.next;
+        self.next += 1;
         for c in line.chars() {
             match c {
                 '“' | '「' => {
                     // Ambiguous nesting or a broken source pair: abandon that candidate.
-                    open = if open.is_some() {
+                    self.open = if self.open.is_some() {
                         None
                     } else {
                         Some((index, if c == '“' { '”' } else { '」' }))
                     };
                 }
                 '”' | '」' => {
-                    let Some((start, expected)) = open.take() else {
+                    let Some((start, expected)) = self.open.take() else {
                         continue;
                     };
                     if expected != c || start == index {
                         continue;
                     }
-                    if let Some(last) = spans.last_mut().filter(|s| *s.end() == start) {
+                    if let Some(last) = self.spans.last_mut().filter(|s| *s.end() == start) {
                         *last = *last.start()..=index;
                     } else {
-                        spans.push(start..=index);
+                        self.spans.push(start..=index);
                     }
                 }
                 _ => {}
             }
         }
     }
-    spans
+}
+
+pub(super) fn spans<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<RangeInclusive<usize>> {
+    let mut scanner = SpanScanner::default();
+    for line in lines {
+        scanner.push(line);
+    }
+    scanner.spans
 }
 
 pub(super) fn position(spans: &[RangeInclusive<usize>], index: usize) -> Option<&'static str> {

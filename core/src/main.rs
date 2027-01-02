@@ -463,9 +463,9 @@ struct ServerConfig {
     mode: String,
 }
 
-#[derive(Debug)]
 struct ServerState {
     config: ServerConfig,
+    project_qa: layers::qa::project::sessions::Sessions,
     provider_call_active: AtomicBool,
     shutdown_requested: AtomicBool,
     active_connections: Arc<AtomicUsize>,
@@ -479,6 +479,7 @@ impl ServerState {
     fn new(config: ServerConfig) -> Self {
         Self {
             config,
+            project_qa: Default::default(),
             provider_call_active: AtomicBool::new(false),
             shutdown_requested: AtomicBool::new(false),
             active_connections: Arc::new(AtomicUsize::new(0)),
@@ -615,7 +616,12 @@ fn run(config: ServerConfig) -> std::io::Result<()> {
 
     // Keep at most one accepted socket waiting when all bounded response slots are busy.
     let mut pending_connection = None;
+    let mut last_qa_cleanup = Instant::now();
     while !state.shutdown_requested.load(Ordering::Acquire) {
+        if last_qa_cleanup.elapsed() >= Duration::from_secs(1) {
+            state.project_qa.expire(Instant::now());
+            last_qa_cleanup = Instant::now();
+        }
         if let Some((stream, request_id)) = pending_connection.take() {
             if let Err(stream) = handle_accepted_stream(stream, Arc::clone(&state), request_id) {
                 pending_connection = Some((stream, request_id));
@@ -1288,8 +1294,17 @@ fn route_request(request: &HttpRequest, state: &ServerState) -> String {
         (_, "/api/projects/translations/update") => {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
         }
+        ("POST", "/api/projects/translations/search") => {
+            match layers::translation::search::search(&request.body) {
+                Ok(response) => json_response(
+                    200,
+                    &serde_json::to_string(&response).expect("serialize search results"),
+                ),
+                Err(error) => json_response(error.status_code, &error.body()),
+            }
+        }
         ("POST", "/api/projects/translations/list") => handle_translation_list(&request.body),
-        (_, "/api/projects/translations/list") => {
+        (_, "/api/projects/translations/list" | "/api/projects/translations/search") => {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
         }
         ("POST", "/api/projects/export/preview") => handle_export_preview(&request.body),
@@ -1338,9 +1353,22 @@ fn route_request(request: &HttpRequest, state: &ServerState) -> String {
             json_response(405, r#"{"error":"method_not_allowed"}"#)
         }
         ("POST", "/api/projects/translation/qa") => handle_translation_qa(&request.body),
-        (_, "/api/projects/translation/qa") => {
-            json_response(405, r#"{"error":"method_not_allowed"}"#)
+        ("POST", "/api/projects/translation/qa/project/start") => {
+            project_qa_response(state.project_qa.start(&request.body))
         }
+        ("POST", "/api/projects/translation/qa/project/step") => {
+            project_qa_response(state.project_qa.step(&request.body))
+        }
+        ("POST", "/api/projects/translation/qa/project/close") => {
+            project_qa_response(state.project_qa.close(&request.body))
+        }
+        (
+            _,
+            "/api/projects/translation/qa"
+            | "/api/projects/translation/qa/project/start"
+            | "/api/projects/translation/qa/project/step"
+            | "/api/projects/translation/qa/project/close",
+        ) => json_response(405, r#"{"error":"method_not_allowed"}"#),
         ("POST", "/api/projects/translation/context-estimate") => {
             handle_translation_context_estimate(&request.body)
         }
@@ -2247,6 +2275,13 @@ fn core_busy_error() -> ApiError {
 fn handle_translation_context_estimate(body: &[u8]) -> String {
     match parse_translation_context_estimate_request(body).and_then(estimate_translation_context) {
         Ok(response) => json_response(200, &translation_context_estimate_response_body(response)),
+        Err(error) => json_response(error.status_code, &error.body()),
+    }
+}
+
+fn project_qa_response(result: Result<String, ApiError>) -> String {
+    match result {
+        Ok(body) => json_response(200, &body),
         Err(error) => json_response(error.status_code, &error.body()),
     }
 }

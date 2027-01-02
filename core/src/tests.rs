@@ -8841,6 +8841,9 @@ fn translation_run_execute_stop_on_first_error_skips_later_batches() {
     let _ = fs::remove_dir_all(project.project_path);
 }
 
+mod project_qa;
+mod review_search;
+
 #[test]
 fn translation_list_returns_segments_in_display_order() {
     let project = create_test_project("translation_list_display_order");

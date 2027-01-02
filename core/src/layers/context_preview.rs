@@ -1203,6 +1203,44 @@ fn segment_record_from_row(
     })
 }
 
+// Project QA matches the effective source in each batch. Keep only confirmed
+// names and term pairs, without retaining profiles, notes or manuscript text.
+#[derive(Default)]
+pub(super) struct QaReferences {
+    pub names: Vec<(String, String)>,
+    pub terms: Vec<(String, String)>,
+}
+
+pub(super) fn qa_references(
+    connection: &Connection,
+    project_id: &str,
+    needs_names: bool,
+    needs_terms: bool,
+) -> Result<QaReferences, ApiError> {
+    let mut refs = QaReferences::default();
+    if needs_names {
+        for c in load_characters(connection, project_id)? {
+            if is_confirmed_character_status(&c.status) {
+                if let Some(target) = c.target_name {
+                    for name in std::iter::once(c.display_name).chain(c.aliases) {
+                        refs.names.push((name, target.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if needs_terms {
+        for term in load_glossary_terms(connection, project_id)? {
+            if context_strength(&term.status) == "strong" && !term.source_term.is_empty() {
+                if let Some(target) = term.target_term.filter(|s| !s.is_empty()) {
+                    refs.terms.push((term.source_term, target));
+                }
+            }
+        }
+    }
+    Ok(refs)
+}
+
 fn load_characters(
     connection: &Connection,
     project_id: &str,
